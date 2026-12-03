@@ -38,7 +38,7 @@ class SelectField extends AbstractField
 	public function getValuePrintable():?string
 	{
 		$val=$this->getValue();
-		if(array_key_exists($val,$this->options))
+		if($val!==null && array_key_exists($val,$this->options))
 			return $this->options[$this->getValue()]->getFriendlyName();
 		return $val;
 	}
