@@ -6,6 +6,10 @@
 namespace rizwanjiwan\common\classes;
 
 use PDO;
+use PDOException;
+use InvalidArgumentException;
+use RuntimeException;
+use rizwanjiwan\common\classes\exceptions\FileNotExistException;
 use rizwanjiwan\common\classes\monolog\HtmlRowFormatter;
 use rizwanjiwan\common\classes\monolog\LoggingBufferHandler;
 use rizwanjiwan\common\classes\monolog\LoggingToggleHandler;
@@ -50,9 +54,14 @@ class LogManager
         self::$consoleLogging=false;
     }
     /**
-     * Create a logger
+     * Create a named logger, falling back to the configured file on database setup failure.
+     *
+     * Database diagnostics identify the exception and enabled SSL settings without
+     * writing credentials, certificate contents, or raw driver messages to the log.
+     *
      * @param null|string $name provide a name if you want to be able to have more robust sectioning in logging
      * @return Logger the logger you can use all nice and ready to go
+     * @throws Exception When the fallback file logger cannot be configured or written.
      */
     public static function createLogger($name=null):Logger
     {
@@ -68,9 +77,17 @@ class LogManager
                     self::createFileLogger();
             }catch(Exception $e)
             {
-                //self::debug('Exception '.$e->getMessage());
                 self::createFileLogger();
-                self::$baseLogger->critical('DB Logger failed: '.$e->getMessage());
+                $failure='DB Logger failed: '.$e::class.' (code '.$e->getCode().')';
+                if($e instanceof PDOException && isset($e->errorInfo[1]))
+                    $failure.='; MySQL error '.$e->errorInfo[1];
+                // These configuration errors contain setting names, never their values.
+                if($e instanceof InvalidArgumentException)
+                    $failure.='; '.$e->getMessage();
+                foreach(['DB_LOG_SSL_CA', 'DB_LOG_SSL_CERT', 'DB_LOG_SSL_KEY'] as $setting)
+                    $failure.='; '.$setting.'='.(Config::get($setting) ? 'configured' : 'absent');
+                $failure.='; server verification='.(strcasecmp((string)Config::get('DB_LOG_SSL_VERIFY_SERVER_CERT'), 'false')===0 ? 'disabled' : 'enabled');
+                self::$baseLogger->critical($failure);
             }
 
         }
@@ -106,6 +123,12 @@ class LogManager
         self::$baseLogger->pushProcessor(new IntrospectionProcessor());
     }
 
+    /**
+     * Attach MySqlHandler using the independent logging database connection.
+     *
+     * @return void
+     * @throws Exception When database, SSL, or handler setup fails; createLogger handles fallback.
+     */
     private static function createDbLogger()
     {
         //self::debug('creating db logger');
@@ -186,27 +209,70 @@ class LogManager
     }
 
     /**
-     * @return PDO connection to logging db.
+     * Connect to the logging database with optional MySQL SSL constructor options.
+     *
+     * DB_LOG_* credentials never inherit application DB_* values. Certificate
+     * settings name readable PEM files using absolute paths. Server certificate
+     * verification defaults to true; only an explicit false setting disables it.
+     * SSL options must be supplied before PDO opens the connection.
+     *
+     * @return PDO Independent logging connection using the utf8mb4 character set.
+     * @throws InvalidArgumentException When an SSL file is unreadable or the verification setting is invalid.
+     * @throws RuntimeException When the PDO MySQL driver lacks a requested SSL option.
+     * @throws PDOException When connection or SSL negotiation fails.
+     * @throws FileNotExistException When Commonpub configuration cannot be initialized.
      */
-    private static function getPdoConn()
+    private static function getPdoConn(): PDO
     {
+        $options=[];
+        // PHP 8.4 introduced driver classes; the PDO aliases are deprecated on 8.5+.
+        $sslAttributePrefix=class_exists(\Pdo\Mysql::class) ? 'Pdo\\Mysql::ATTR_SSL_' : 'PDO::MYSQL_ATTR_SSL_';
+        foreach(['CA', 'CERT', 'KEY'] as $suffix)
+        {
+            $setting='DB_LOG_SSL_'.$suffix;
+            $path=Config::get($setting);
+            if($path!==false && $path!=='')
+            {
+                if(!is_file($path) || !is_readable($path))
+                    throw new InvalidArgumentException($setting.' must refer to a readable PEM file.');
+                if(!defined($sslAttributePrefix.$suffix))
+                    throw new RuntimeException('The PDO MySQL driver does not support '.$setting.'.');
+                $options[constant($sslAttributePrefix.$suffix)]=$path;
+            }
+        }
+        $verification=Config::get('DB_LOG_SSL_VERIFY_SERVER_CERT');
+        if($verification!==false && $verification!=='')
+        {
+            $verification=strtolower($verification);
+            if($verification!=='true' && $verification!=='false')
+                throw new InvalidArgumentException('DB_LOG_SSL_VERIFY_SERVER_CERT must be true or false.');
+        }
+        if($options!==[] || ($verification!==false && $verification!==''))
+        {
+            if(!defined($sslAttributePrefix.'VERIFY_SERVER_CERT'))
+                throw new RuntimeException('The PDO MySQL driver does not support DB_LOG_SSL_VERIFY_SERVER_CERT.');
+            $options[constant($sslAttributePrefix.'VERIFY_SERVER_CERT')]=$verification!=='false';
+        }
         $pdo=new PDO(
-            'mysql:host='.Config::get('DB_LOG_HOST').';port='.Config::get('DB_LOG_PORT').';dbname='.Config::get('DB_LOG_DATABASE'),
+            'mysql:host='.Config::get('DB_LOG_HOST').';port='.Config::get('DB_LOG_PORT').';dbname='.Config::get('DB_LOG_DATABASE').';charset=utf8mb4',
             Config::get('DB_LOG_LOGIN'),
             Config::get('DB_LOG_PASSWORD'),
-            array (
-                'charset' => 'utf8mb4',
-                'queries' =>
-                    array (
-                        'utf8'=>"SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, COLLATION_CONNECTION = utf8mb4_unicode_ci, COLLATION_DATABASE = utf8mb4_unicode_ci, COLLATION_SERVER = utf8mb4_unicode_ci"
-                    ),
-            ));
+            $options);
         return $pdo;
     }
 
     /**
-     * Truncate the log if using db logging
+     * Delete expired database log entries using the same optional SSL configuration.
+     *
+     * Keeps at least seven days of records. Connection and deletion failures are
+     * passed to the caller; this maintenance operation does not create a logger.
+     *
      * @param int $daysAgo number of days back to save logs
+     * @return void
+     * @throws InvalidArgumentException When logging SSL configuration is invalid.
+     * @throws RuntimeException When the PDO MySQL driver lacks a requested SSL option.
+     * @throws PDOException When the logging connection or deletion fails.
+     * @throws FileNotExistException When Commonpub configuration cannot be initialized.
      */
     public static function truncateLog($daysAgo=30)
     {

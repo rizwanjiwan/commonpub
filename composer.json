@@ -33,8 +33,12 @@
       "php tests/oauth_callback.php",
       "php tests/sso_observations.php",
       "php tests/microsoft_domain_lookup.php",
-      "php tests/config_maps.php"
-    ]
+      "php tests/config_maps.php",
+      "php tests/db_logger_configuration.php"
+    ],
+    "test:db-logger": "bash tests/run-db-logger-mysql.sh",
+    "test:db-logger:php83": "bash tests/run-db-logger-mysql.sh 8.3",
+    "test:db-logger:php85": "bash tests/run-db-logger-mysql.sh 8.5"
   },
   "config": {
     "platform": {

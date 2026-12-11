@@ -1,4 +1,4 @@
-#For logging to a DB, provide credentials:
+#Application database credentials. Database logging uses its separate DB_LOG_* settings below.
 DB_HOST=127.0.0.1
 DB_PORT=3306
 DB_LOGIN=dev
@@ -15,6 +15,13 @@ DB_LOG_LOGIN=username
 DB_LOG_PASSWORD=password
 DB_LOG_DATABASE=log
 DB_LOG_TABLE=log
+#Optional MySQL SSL settings for the logging connection only. Use absolute paths to readable PEM files.
+#Leave these commented out to keep existing connections without SSL options.
+#DB_LOG_SSL_CA=/absolute/path/storage/mysql-certs/server-ca.pem
+#DB_LOG_SSL_CERT=/absolute/path/storage/mysql-certs/client-cert.pem
+#DB_LOG_SSL_KEY=/absolute/path/storage/mysql-certs/client-key.pem
+#Server certificate verification defaults to true when omitted. Explicit false disables verification.
+#DB_LOG_SSL_VERIFY_SERVER_CERT=true
 #do you want to skip initializing the log table? Default is false
 DB_LOG_SKIP_INIT=[true/false]
 
