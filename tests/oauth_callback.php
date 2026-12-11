@@ -48,7 +48,7 @@ final class CallbackFixture
 }
 
 /**
- * Verify one callback failure, including its sanitized exception and single log event.
+ * Verify one legacy callback failure and its separate observation-only audit event.
  *
  * @param string $error Structured OAuth error code from the mock endpoint.
  * @param bool $afterExchange Whether the rejection comes from the later identity lookup.
@@ -79,14 +79,22 @@ function checkCallbackFailure(string $error, bool $afterExchange, bool $recovera
         $fixture->processCallback($request);
         throw new RuntimeException('The callback should have failed.');
     } catch (AuthorizationException $e) {
-        $records = $handler->getRecords();
+        $records = [];
+        $observations = [];
+        foreach ($handler->getRecords() as $record)
+        {
+            if (str_starts_with($record->message, 'SSO observation: '))
+                $observations[] = $record;
+            else
+                $records[] = $record;
+        }
         $level = $recoverable ? Level::Info : Level::Error;
         $operation = $recoverable ? 'invalid_grant' : ($afterExchange ? 'identity lookup' : 'authorization code exchange');
         if (($e instanceof RejectedAuthorizationCodeException) !== $recoverable
-            || count($records) !== 1 || $records[0]->level !== $level
+            || count($records) !== 1 || count($observations) !== 1 || $records[0]->level !== $level
             || !str_contains($records[0]->message, $operation))
             throw new RuntimeException('Unexpected callback classification for '.$error.' during '.$operation.'.');
-        if (str_contains(json_encode($records[0]->toArray(), JSON_THROW_ON_ERROR).$e->getMessage(), 'private-')
+        if (str_contains(json_encode($handler->getRecords(), JSON_THROW_ON_ERROR).$e->getMessage(), 'private-')
             || $e->getPrevious() !== null)
             throw new RuntimeException('Callback failure exposed provider details.');
     }

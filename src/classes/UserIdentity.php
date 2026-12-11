@@ -27,9 +27,15 @@ class UserIdentity
     private ?int $method=null;
     private ?int $dbId=null;    //ony used in implementations that need an ID into a DB
     private Logger $log;
+    /** @var SsoObservation|null Optional diagnostics; never consulted by authorization or role helpers. */
+    private ?SsoObservation $ssoObservation = null;
 
     /**
-     * UserIdentity constructor.
+     * Restore the existing signed session or development bypass, with optional SSO diagnostics.
+     *
+     * Missing diagnostic metadata does not change session acceptance or the twelve-hour lifetime.
+     *
+     * @throws Exception When the existing session, configuration, or logging initialization fails.
      */
     protected function __construct()
     {
@@ -79,6 +85,11 @@ class UserIdentity
                 $this->email=$_SESSION['email'];
                 $this->picture=$_SESSION['picture'];
                 $this->method=$_SESSION['method'];
+                $observation = SsoObservation::fromSession($_SESSION[SsoObservation::SESSION_KEY] ?? null);
+                if (($this->method === self::METHOD_GOOGLE || $this->method === self::METHOD_AZURE_AD)
+                    && $observation !== null && $observation->method === $this->method
+                    && $observation->email !== null && strtolower($observation->email) === strtolower($this->email))
+                    $this->ssoObservation = $observation;
                 if((array_key_exists('dbId',$_SESSION)))
                     $this->dbId=$_SESSION['dbId'];
                 $this->isAuthed=true;
@@ -104,13 +115,17 @@ class UserIdentity
     }
 
     /**
-     * Set the identity for a user
-     * @param $name string name of the user
-     * @param $domain string domain name for the user
-     * @param $email string email of the user
-     * @param $picture ?string url to the user's picture
-     * @param $method int the METHOD_* of managing identity
-     * @param string|null $dbId optional database id to store in the identity
+     * Set the identity using the existing email-first, domain-second allowlist behavior.
+     *
+     * AUTH_ALLOWED_USERS takes precedence over AUTH_ALLOWED_DOMAINS. Missing
+     * both permits every identity. SSO observations do not participate in this decision.
+     * @param string $name Name of the user.
+     * @param string $domain Existing identity domain, normalized to lowercase.
+     * @param string $email User's email, normalized to lowercase before allowlist matching.
+     * @param string|null $picture URL of the user's picture.
+     * @param int $method METHOD_* identifying the original login mechanism.
+     * @param string|null $dbId Optional numeric database ID, stored using the existing integer property.
+     * @return void The same twelve-hour session is created after successful authorization.
      * @throws AuthorizationException if there is an issue due to the user's access
      */
     public function setIdentity(string $name,string $domain, string $email,?string $picture,int $method,?string $dbId=null)
@@ -137,6 +152,8 @@ class UserIdentity
 
 
         //all is good
+        $this->ssoObservation = null;
+        unset($_SESSION[SsoObservation::SESSION_KEY]);
         $this->isAuthed=true;
         $this->name=$name;
         $this->domain=$domain;
@@ -161,7 +178,9 @@ class UserIdentity
     }
 
     /**
-     * Clear the previously set identity
+     * Clear the existing identity and its optional SSO diagnostic metadata.
+     *
+     * @return void Pending OAuth attempts are managed separately by AuthenticationTrait.
      */
     public function clearIdentity()
     {
@@ -171,6 +190,8 @@ class UserIdentity
         $this->domain=null;
         $this->email=null;
         $this->picture=null;
+        $this->ssoObservation = null;
+        unset($_SESSION[SsoObservation::SESSION_KEY]);
         unset($_SESSION['name']);
         unset($_SESSION['domain']);
         unset($_SESSION['email']);
@@ -211,6 +232,11 @@ class UserIdentity
     {
         return $this->isAuthed;
     }
+    /**
+     * Preserve the legacy domain-based developer helper during observation-only rollout.
+     *
+     * @return bool Existing domain comparison; this does not verify a provider role or membership.
+     */
     public function isDeveloper():bool
     {
         return strcmp($this->getDomain(),'jiwan.ca')===0;
@@ -219,6 +245,7 @@ class UserIdentity
     {
         return $this->name;
     }
+    /** @return string|null Legacy identity domain, which is an email suffix for the SSO callbacks. */
     public function getDomain():?string
     {
         return $this->domain;
@@ -240,6 +267,38 @@ class UserIdentity
     public function getDbId():?int
     {
         return $this->dbId;
+    }
+
+    /**
+     * Attach optional evidence only to the SSO identity that produced it.
+     *
+     * This method does not grant access, extend expiry, or change the legacy session token.
+     *
+     * @param SsoObservation $observation Successful callback's diagnostic record, without credentials.
+     * @return void Inapplicable observations are ignored rather than affecting authentication.
+     */
+    public function setSsoObservation(SsoObservation $observation): void
+    {
+        if ($this->isAuthed && ($this->method === self::METHOD_GOOGLE || $this->method === self::METHOD_AZURE_AD)
+            && $observation->method === $this->method && $observation->legacyAuthorization === 'allowed'
+            && $observation->email !== null && strtolower($observation->email) === $this->email)
+        {
+            $this->ssoObservation = clone $observation;
+            $_SESSION[SsoObservation::SESSION_KEY] = $observation->toSession();
+        }
+    }
+
+    /**
+     * Expose the last successful callback's optional diagnostics for inspection.
+     *
+     * Microsoft fields can contain unverified candidates; inspect identifierSource
+     * and idTokenValidation before interpreting them. This is not a role API.
+     *
+     * @return SsoObservation|null Snapshot of diagnostic evidence, or null for existing/non-SSO sessions.
+     */
+    public function getSsoObservation(): ?SsoObservation
+    {
+        return $this->ssoObservation === null ? null : clone $this->ssoObservation;
     }
 
     /**

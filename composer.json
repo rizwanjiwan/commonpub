@@ -12,13 +12,15 @@
     "league/oauth2-client": "^2.9",
     "microsoft/microsoft-graph": "^3.2",
     "league/oauth2-google":"^5.0",
+    "firebase/php-jwt": "^7.2.3",
     "phpmailer/phpmailer": "^7.1",
     "pda/pheanstalk": "^8.0",
     "nesbot/carbon": "^3.11",
     "sentry/sdk": "^4.0",
     "ext-json": "*",
     "ext-pdo": "*",
-    "ext-ctype": "*"
+    "ext-ctype": "*",
+    "ext-openssl": "*"
   },
   "autoload": {
     "psr-4": {
@@ -28,7 +30,8 @@
   "scripts": {
     "test": [
       "php tests/php85_compatibility.php",
-      "php tests/oauth_callback.php"
+      "php tests/oauth_callback.php",
+      "php tests/sso_observations.php"
     ]
   },
   "config": {
