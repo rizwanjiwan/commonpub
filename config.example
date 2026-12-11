@@ -39,6 +39,14 @@ AUTH_SECRET=[random string +16 char]
 #OAUTH_MS_CLIENT_ID=[from microsoft]
 #OAUTH_MS_CLIENT_SECRET=[from microsoft]
 
+#Microsoft domain => approved tenant ID map. JSON object on one line, not a comma-separated list.
+#Required for each Microsoft work-email domain accepted by an email/domain-restricted service.
+#Keep the mapping attached to its domain; use scripts/resolve-microsoft-domains.php to review IDs.
+AUTH_MS_DOMAIN_TENANTS={}
+#Enable only on services that deliberately trust personal Microsoft accounts' claimed email.
+#State, PKCE and signed ID-token validation still apply. Outlook/Hotmail domains are not tenant-map keys.
+AUTH_MS_ALLOW_PERSONAL_ACCOUNTS=false
+
 #For sending email
 SMTP_LOGIN=[google apps login to send email]
 SMTP_PASSWORD=[google apps password to send email]

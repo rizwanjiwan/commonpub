@@ -101,6 +101,44 @@ class Config
 		return $trimmedVals;
 	}
 
+    /**
+     * Read a JSON object from the standard config file or CONFIG_ENV environment.
+     *
+     * Unlike getArray(), which reads comma-separated lists, this preserves named
+     * relationships such as customer domain => approved Microsoft tenant ID.
+     * Values must be nonempty strings. Missing keys return false; malformed
+     * configuration throws so callers cannot silently fall back to weaker policy.
+     *
+     * @param string $key Configuration key containing a JSON object on one line.
+     * @return array<string, string>|false Named values, or false when the key is absent.
+     * @throws \UnexpectedValueException When the value is not an object of nonempty strings.
+     * @throws FileNotExistException When the standard configuration cannot be initialized.
+     */
+    public static function getMap(string $key): array|false
+    {
+        $value = self::get($key);
+        if ($value === false)
+            return false;
+        try
+        {
+            $document = json_decode($value, false, 32, JSON_THROW_ON_ERROR);
+        }
+        catch (\JsonException $e)
+        {
+            throw new \UnexpectedValueException('Invalid JSON map in configuration key '.$key.'.');
+        }
+        if (!$document instanceof \stdClass)
+            throw new \UnexpectedValueException('Configuration key '.$key.' must contain a JSON object.');
+        $result = [];
+        foreach ($document as $name => $entry)
+        {
+            if (!is_string($name) || $name === '' || !is_string($entry) || $entry === '')
+                throw new \UnexpectedValueException('Configuration key '.$key.' requires named, nonempty string values.');
+            $result[$name] = $entry;
+        }
+        return $result;
+    }
+
 	/**
 	 * Get the value for a given key as a boolean
 	 * @param $key string key from the config

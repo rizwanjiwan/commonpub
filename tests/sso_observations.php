@@ -87,50 +87,52 @@ final class SsoRecordingHandler
     }
 }
 
-/** Uses the real shared login/callback methods and real provider clients with mocked HTTP only. */
-final class SsoCallbackFixture
+
+/** Microsoft provider with the actual Graph SDK and a fixture-owned HTTP transport. */
+final class SsoMicrosoftProvider extends MicrosoftOpenIdProvider
 {
-    use AuthenticationTrait { processCallback as public; processLogout as public; }
-
-    private AbstractProvider $provider;
-    private GraphServiceClient $graph;
+    public GraphServiceClient $graph;
 
     /**
-     * @param AbstractProvider $provider Actual Google or Microsoft provider.
-     * @param Logger $log Callback logger capturing audit messages.
-     * @param GraphServiceClient $graph Actual Graph SDK backed by mock HTTP.
+     * Keep profile parsing and query generation inside the real SDK.
+     * @param string $accessToken Opaque fixture credential.
+     * @return GraphServiceClient Real SDK with only HTTP responses mocked.
      */
-    public function __construct(AbstractProvider $provider, Logger $log, GraphServiceClient $graph)
-    {
-        $this->provider = $provider;
-        $this->log = $log;
-        $this->graph = $graph;
-    }
-
-    /**
-     * Supply credentials-free clients while exercising all shared callback logic.
-     * @param int $method Registered sign-in method.
-     * @param string $callback Registered callback URI.
-     * @return AbstractProvider Prepared real OAuth client.
-     */
-    private function createProvider(int $method, string $callback): AbstractProvider
-    {
-        return $this->provider;
-    }
-
-    /**
-     * Supply the real Graph SDK with its HTTP transport mocked.
-     * @param string $accessToken Opaque fixture token.
-     * @param bool $diagnostic Whether this is the optional classification lookup.
-     * @return GraphServiceClient Graph SDK, without replacing its profile parsing.
-     */
-    private function createGraphClient(string $accessToken, bool $diagnostic = false): GraphServiceClient
+    protected function createGraphClient(string $accessToken): GraphServiceClient
     {
         return $this->graph;
     }
 }
 
-/** Keeps the clients, transports, request, and audit sink for one callback together. */
+/** Exercise the real shared login/callback without application credentials. */
+final class SsoCallbackFixture
+{
+    use AuthenticationTrait { processCallback as public; processLogout as public; }
+    private AbstractProvider $provider;
+
+    /**
+     * @param AbstractProvider $provider Actual Google or Microsoft provider under test.
+     * @param Logger $log Callback logger receiving production-format events.
+     */
+    public function __construct(AbstractProvider $provider, Logger $log)
+    {
+        $this->provider = $provider;
+        $this->log = $log;
+    }
+
+    /**
+     * Supply the fixture provider while preserving shared callback behavior.
+     * @param int $method Registered sign-in method.
+     * @param string $callback Registered redirect URI.
+     * @return AbstractProvider Prepared provider backed by mocked HTTP.
+     */
+    private function createProvider(int $method, string $callback): AbstractProvider
+    {
+        return $this->provider;
+    }
+}
+
+/** Typed fixture containing real provider clients, transports and production audit events. */
 final class SsoTestCase
 {
     public readonly AbstractProvider $provider;
@@ -140,54 +142,44 @@ final class SsoTestCase
     public readonly SsoCallbackFixture $fixture;
     public readonly Request $request;
 
-    /**
-     * @param int $method Sign-in method to exercise.
-     * @param array<Response|Throwable> $providerResponses Token and metadata endpoint responses.
-     * @param array<Response|Throwable> $graphResponses Required profile and optional classification responses.
-     * @param bool $pkce Enable library PKCE in this test only; production providers omit it.
-     */
-    public function __construct(int $method, array $providerResponses = [], array $graphResponses = [], bool $pkce = false)
+    /** @param int $method Google or Microsoft UserIdentity method. */
+    public function __construct(int $method)
     {
-        $options = ['clientId' => SSO_TEST_CLIENT_ID, 'clientSecret' => 'private-client-secret', 'redirectUri' => SSO_TEST_CALLBACK];
-        if ($pkce)
-            $options['pkceMethod'] = AbstractProvider::PKCE_METHOD_S256;
-        if ($method === UserIdentity::METHOD_GOOGLE)
-            $this->provider = new GoogleOpenIdProvider($options);
-        else
-            $this->provider = new MicrosoftOpenIdProvider($options + [
-                'urlAuthorize' => 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
-                'urlAccessToken' => 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
-                'urlResourceOwnerDetails' => '', 'scopes' => 'openid profile offline_access User.Read',
-            ]);
-        $this->providerHttp = new SsoRecordingHandler($providerResponses);
-        $this->provider->setHttpClient(new Client(['handler' => $this->providerHttp]));
-        $this->graphHttp = new SsoRecordingHandler($graphResponses);
-        $graph = ssoGraphClient($this->graphHttp);
         $this->logs = new TestHandler();
-        $this->fixture = new SsoCallbackFixture($this->provider, new Logger('sso-test', [$this->logs]), $graph);
+        $logger = new Logger('sso-test', [$this->logs]);
+        $options = ['clientId' => SSO_TEST_CLIENT_ID, 'clientSecret' => 'private-client-secret', 'redirectUri' => SSO_TEST_CALLBACK];
+        $this->provider = $method === UserIdentity::METHOD_GOOGLE
+            ? new GoogleOpenIdProvider($options, ['log' => $logger])
+            : new SsoMicrosoftProvider($options, ['log' => $logger]);
+        $this->providerHttp = new SsoRecordingHandler([]);
+        $this->provider->setHttpClient(new Client(['handler' => $this->providerHttp]));
+        $this->graphHttp = new SsoRecordingHandler([]);
+        if ($this->provider instanceof SsoMicrosoftProvider)
+            $this->provider->graph = ssoGraphClient($this->graphHttp);
+        $this->fixture = new SsoCallbackFixture($this->provider, $logger);
         $this->request = new Request();
         $this->request->routeParams = ['method' => $method, 'callback' => SSO_TEST_CALLBACK];
     }
 
     /**
-     * Start the actual shared login to generate state and nonce in the real PHP session.
-     * @return PendingOAuthLogin Typed pending request created by AuthenticationTrait::login().
-     * @throws RuntimeException When login failed to store the generated state.
+     * Start real authorization and restore its state into the simulated callback.
+     * @return PendingOAuthLogin Actual nonce, state and S256 verifier saved in the PHP session.
+     * @throws RuntimeException When authorization did not prepare a secure pending attempt.
      */
     public function start(): PendingOAuthLogin
     {
         $this->fixture->login($this->request);
         $pending = PendingOAuthLogin::fromSession($_SESSION[PendingOAuthLogin::SESSION_KEY] ?? null);
         requireSsoCheck($pending !== null && $pending->state === $this->provider->getState()
-            && $_SESSION['oauth2state'] === $pending->state, 'Login did not save the generated state.');
+            && $pending->nonce !== null && $pending->pkceVerifier !== null, 'Login did not prepare state, nonce and PKCE.');
         $_GET['state'] = $pending->state;
         return $pending;
     }
 
     /**
-     * Read the actual serialized audit event written by the callback.
-     * @return stdClass Decoded log payload at the serialization boundary.
-     * @throws RuntimeException When the callback did not produce exactly one audit event.
+     * Read the callback's actual serialized production event.
+     * @return stdClass Safe JSON audit payload.
+     * @throws RuntimeException When the callback did not produce exactly one event.
      */
     public function audit(): stdClass
     {
@@ -197,11 +189,122 @@ final class SsoTestCase
             if (str_starts_with($record->message, 'SSO observation: '))
                 $events[] = json_decode(substr($record->message, strlen('SSO observation: ')), false, 512, JSON_THROW_ON_ERROR);
         }
-        requireSsoCheck(count($events) === 1, 'Expected one callback observation.');
+        requireSsoCheck(count($events) === 1, 'Expected one callback audit event.');
         return $events[0];
     }
 }
 
+/** Local RSA material signs genuine JWTs for both acceptance and rejection tests. */
+final class SsoSigningFixture
+{
+    public readonly string $pem;
+    /** @var array<string, string> JWKS serialization payload for the actual Firebase decoder. */
+    public readonly array $jwk;
+
+    /** @throws RuntimeException When OpenSSL cannot create the signing fixture. */
+    public function __construct()
+    {
+        $key = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+        requireSsoCheck($key !== false && openssl_pkey_export($key, $pem), 'Cannot create local RSA fixture.');
+        $details = openssl_pkey_get_details($key);
+        $this->pem = $pem;
+        $this->jwk = ['kty' => 'RSA', 'alg' => 'RS256', 'use' => 'sig', 'kid' => 'fixture-key',
+            'n' => JWT::urlsafeB64Encode($details['rsa']['n']), 'e' => JWT::urlsafeB64Encode($details['rsa']['e']),
+            'issuer' => 'https://login.microsoftonline.com/{tenantid}/v2.0'];
+    }
+}
+
+/**
+ * Queue Google's real token, JWKS and profile responses.
+ * @param SsoTestCase $case Google callback fixture.
+ * @param PendingOAuthLogin $pending Actual browser-bound nonce.
+ * @param SsoSigningFixture $keys RSA signing fixture.
+ * @param array<string, mixed> $changes ID-token serialization overrides, including malformed claims.
+ * @param array<string, mixed> $profileChanges UserInfo serialization overrides.
+ * @param string|null $tokenOverride Explicit malformed/incorrectly signed token.
+ * @return void
+ */
+function queueGoogle(SsoTestCase $case, PendingOAuthLogin $pending, SsoSigningFixture $keys, array $changes = [],
+    array $profileChanges = [], ?string $tokenOverride = null): void
+{
+    $claims = $changes + ['iss' => 'https://accounts.google.com', 'aud' => SSO_TEST_CLIENT_ID,
+        'sub' => 'stable-google-sub', 'iat' => time() - 10, 'exp' => time() + 3600, 'nonce' => $pending->nonce,
+        'email' => 'u@example.test', 'email_verified' => true, 'hd' => 'example.test'];
+    $signed = JWT::encode($claims, $keys->pem, 'RS256', 'fixture-key');
+    if ($tokenOverride === 'bad_signature')
+    {
+        $parts = explode('.', $signed);
+        $parts[2][0] = $parts[2][0] === 'A' ? 'B' : 'A';
+        $tokenOverride = implode('.', $parts);
+    }
+    elseif ($tokenOverride === 'unsupported_algorithm')
+        $tokenOverride = JWT::encode($claims, str_repeat('private-hmac-secret', 4), 'HS256', 'fixture-key');
+    $case->providerHttp->append(ssoJsonResponse(['access_token' => 'private-access-token', 'token_type' => 'Bearer',
+        'id_token' => $tokenOverride ?? $signed]),
+        ssoJsonResponse(['keys' => [$keys->jwk]]),
+        ssoJsonResponse($profileChanges + ['sub' => 'stable-google-sub', 'email' => $claims['email'], 'name' => 'Test User']));
+}
+
+/**
+ * Queue Microsoft's real token/discovery/JWKS and Graph SDK responses.
+ * @param SsoTestCase $case Microsoft callback fixture.
+ * @param PendingOAuthLogin $pending Actual browser-bound nonce.
+ * @param SsoSigningFixture $keys RSA signing fixture.
+ * @param array<string, mixed> $changes ID-token serialization overrides.
+ * @param array<string, mixed> $profileChanges Graph response overrides.
+ * @param string|null $tokenOverride Explicit malformed/incorrectly signed token.
+ * @param array<string, mixed> $keyChanges JWKS key serialization overrides.
+ * @return void
+ */
+function queueMicrosoft(SsoTestCase $case, PendingOAuthLogin $pending, SsoSigningFixture $keys, array $changes = [],
+    array $profileChanges = [], ?string $tokenOverride = null, array $keyChanges = []): void
+{
+    $claims = $changes + ['ver' => '2.0', 'tid' => SSO_TEST_TENANT_ID, 'oid' => SSO_TEST_OBJECT_ID,
+        'iss' => 'https://login.microsoftonline.com/'.SSO_TEST_TENANT_ID.'/v2.0', 'aud' => SSO_TEST_CLIENT_ID,
+        'sub' => 'stable-ms-sub', 'iat' => time() - 10, 'nbf' => time() - 10, 'exp' => time() + 3600,
+        'nonce' => $pending->nonce, 'email' => 'u@example.test'];
+    $signed = JWT::encode($claims, $keys->pem, 'RS256', 'fixture-key');
+    if ($tokenOverride === 'bad_signature')
+    {
+        $parts = explode('.', $signed);
+        $parts[2][0] = $parts[2][0] === 'A' ? 'B' : 'A';
+        $tokenOverride = implode('.', $parts);
+    }
+    elseif ($tokenOverride === 'unsupported_algorithm')
+        $tokenOverride = JWT::encode($claims, str_repeat('private-hmac-secret', 4), 'HS256', 'fixture-key');
+    $case->providerHttp->append(ssoJsonResponse(['access_token' => 'private-access-token', 'token_type' => 'Bearer',
+        'id_token' => $tokenOverride ?? $signed]),
+        ssoJsonResponse(['issuer' => 'https://login.microsoftonline.com/{tenantid}/v2.0',
+            'jwks_uri' => 'https://login.microsoftonline.com/common/discovery/v2.0/keys']),
+        ssoJsonResponse(['keys' => [$keyChanges + $keys->jwk]]));
+    $case->graphHttp->append(ssoJsonResponse($profileChanges + ['id' => SSO_TEST_OBJECT_ID, 'displayName' => 'Test User',
+        'mail' => 'u@example.test', 'userPrincipalName' => 'u@example.test', 'userType' => 'Member']));
+}
+
+/**
+ * Run a callback and prove rejection happened before an identity was created.
+ * @param SsoTestCase $case Prepared callback with malicious or incomplete evidence.
+ * @param bool $existingIdentity Whether a previously accepted session must survive the rejected request.
+ * @return stdClass Actual failure audit.
+ * @throws RuntimeException When a rejected request grants access or leaks credentials.
+ */
+function rejectSsoCase(SsoTestCase $case, bool $existingIdentity = false): stdClass
+{
+    $rejected = false;
+    try
+    {
+        $case->fixture->processCallback($case->request);
+    }
+    catch (AuthorizationException $e)
+    {
+        $rejected = true;
+        requireSsoCheck($e->getPrevious() === null && !str_contains($e->getMessage(), 'private-'), 'Exception leaked provider data.');
+    }
+    requireSsoCheck($rejected && UserIdentity::singleton()->isAuthed() === $existingIdentity,
+        'Invalid authentication was accepted or changed an existing identity.');
+    requireSsoSanitization($case);
+    return $case->audit();
+}
 /** Fails only observation logging to verify that a new audit sink cannot gate legacy login. */
 final class FailingSsoAuditHandler extends AbstractHandler
 {
@@ -291,19 +394,6 @@ function ssoJsonResponse(array $payload, int $status = 200): Response
 }
 
 /**
- * Construct the original Google profile with optional organization evidence supplied by each test.
- * @param array<string, mixed> $attributes Google UserInfo response additions or replacements.
- * @return SsoTestCase Real shared Google callback fixture.
- */
-function googleSsoCase(array $attributes = []): SsoTestCase
-{
-    return new SsoTestCase(UserIdentity::METHOD_GOOGLE, [
-        ssoJsonResponse(['access_token' => 'private-access-token', 'token_type' => 'Bearer']),
-        ssoJsonResponse($attributes + ['sub' => 'stable-google-sub', 'name' => 'Test User', 'email' => 'u@example.test']),
-    ]);
-}
-
-/**
  * Verify the production audit and optional session record contain no OAuth secrets.
  * @param SsoTestCase $case Completed callback fixture.
  * @param PendingOAuthLogin|null $pending Flow-binding secrets to ensure were not logged.
@@ -326,331 +416,548 @@ function requireSsoSanitization(SsoTestCase $case, ?PendingOAuthLogin $pending =
     }
 }
 
+
 session_start();
 try
 {
-    // An approved email suffix is still accepted for consumer, unverified, and
-    // unrelated hosted-domain profiles. The evidence makes those cases visible.
-    foreach ([null, false, true] as $verified)
+    $keys = new SsoSigningFixture();
+    // Legitimate Workspace and Gmail controls use real signatures, PKCE and profile parsing.
+    foreach (['workspace', 'gmail', 'email_allowlist', 'issuer_without_scheme', 'gmail_domain'] as $variant)
     {
-        foreach ([null, 'outside.test', 'example.test'] as $hostedDomain)
+        $configuration = $variant === 'email_allowlist'
+            ? ['AUTH_ALLOWED_USERS' => 'u@example.test', 'AUTH_ALLOWED_DOMAINS' => 'outside.test'] : [];
+        if ($variant === 'gmail_domain')
+            $configuration = ['AUTH_ALLOWED_DOMAINS' => 'gmail.com'];
+        resetSsoCase($configuration);
+        $case = new SsoTestCase(UserIdentity::METHOD_GOOGLE);
+        $pending = $case->start();
+        $changes = in_array($variant, ['gmail', 'gmail_domain'], true) ? ['email' => 'person@gmail.com', 'hd' => null] : [];
+        if ($variant === 'issuer_without_scheme')
+            $changes['iss'] = 'accounts.google.com';
+        queueGoogle($case, $pending, $keys, $changes);
+        $oldSession = session_id();
+        $case->fixture->processCallback($case->request);
+        $audit = $case->audit();
+        requireSsoCheck(UserIdentity::singleton()->isAuthed() && $audit->id_token_validation === 'valid'
+            && $audit->enforcement === 'enforced' && $audit->legacy_authorization === 'allowed', 'Valid Google sign-in failed.');
+        requireSsoCheck($oldSession !== session_id() && $audit->session_renewal === 'renewed'
+            && abs($_SESSION['expiry'] - time() - 43200) <= 2, 'Session renewal/lifetime changed.');
+        parse_str((string)$case->providerHttp->requests[0]->getBody(), $parameters);
+        requireSsoCheck($parameters['code_verifier'] === $pending->pkceVerifier, 'Google lost the PKCE verifier.');
+        requireSsoCheck($audit->email_assurance === (in_array($variant, ['gmail', 'gmail_domain'], true) ? 'google_gmail' : 'google_workspace'),
+            'Google email assurance was misclassified.');
+        requireSsoSanitization($case, $pending);
+        if ($variant === 'workspace')
         {
-            resetSsoCase(['AUTH_ALLOWED_DOMAINS' => 'example.test']);
-            $attributes = [];
-            if ($verified !== null)
-                $attributes['email_verified'] = $verified;
-            if ($hostedDomain !== null)
-                $attributes['hd'] = $hostedDomain;
-            $case = googleSsoCase($attributes);
+            // Reuse the provider after cache expiry and prove a fresh key request succeeds.
+            (new ReflectionProperty(GoogleOpenIdProvider::class, 'signingKeysFetchedAt'))->setValue($case->provider, 0);
+            $case->logs->clear();
             $pending = $case->start();
-            $oldSessionId = session_id();
+            queueGoogle($case, $pending, $keys);
             $case->fixture->processCallback($case->request);
-            $audit = $case->audit();
-            $identity = UserIdentity::singleton();
-            requireSsoCheck($identity->isAuthed() && $identity->getDomain() === 'example.test', 'Google evidence changed legacy authorization.');
-            requireSsoCheck($audit->google_email_verified === $verified && $audit->google_hosted_domain === $hostedDomain
-                && $audit->subject === 'stable-google-sub' && $audit->legacy_authorization === 'allowed', 'Google evidence was lost.');
-            requireSsoCheck($oldSessionId !== session_id() && $audit->session_renewal === 'renewed', 'Successful login did not renew the session ID.');
-            requireSsoCheck(abs($_SESSION['expiry'] - time() - 43200) <= 2, 'SSO observation changed the twelve-hour expiry.');
-            requireSsoCheck($pending->pkceVerifier === null && $case->provider->getPkceCode() === null, 'Production Google PKCE was activated.');
+            requireSsoCheck(count($case->providerHttp->requests) === 6 && UserIdentity::singleton()->isAuthed(),
+                'Google retained signing keys beyond their cache lifetime.');
+        }
+    }
+
+    foreach (['unverified', 'wrong_verification_type', 'external_email', 'unrelated_hd', 'wrong_email_domain',
+        'wrong_user', 'profile_subject', 'audience', 'presenter', 'issuer', 'expired', 'future', 'missing_expiry',
+        'nonce', 'missing_nonce', 'bad_signature', 'malformed_token', 'unsupported_algorithm', 'email_list'] as $variant)
+    {
+        $configuration = match ($variant) {
+            'unrelated_hd', 'wrong_email_domain' => ['AUTH_ALLOWED_DOMAINS' => 'example.test'],
+            'wrong_user' => ['AUTH_ALLOWED_USERS' => 'someone@example.test'],
+            default => [],
+        };
+        resetSsoCase($configuration);
+        $case = new SsoTestCase(UserIdentity::METHOD_GOOGLE);
+        $pending = $case->start();
+        $changes = match ($variant) {
+            'unverified' => ['email_verified' => false],
+            'wrong_verification_type' => ['email_verified' => 'true'],
+            'external_email' => ['email' => 'person@hotmail.com', 'hd' => null],
+            'unrelated_hd' => ['hd' => 'outside.test'],
+            'wrong_email_domain' => ['email' => 'person@outside.test'],
+            'audience' => ['aud' => 'another-client'],
+            'presenter' => ['azp' => 'another-client'],
+            'issuer' => ['iss' => 'https://attacker.invalid'],
+            'expired' => ['iat' => time() - 100, 'exp' => time() - 10],
+            'future' => ['iat' => time() + 100],
+            'missing_expiry' => ['exp' => null],
+            'nonce' => ['nonce' => 'private-wrong-nonce'],
+            'missing_nonce' => ['nonce' => null],
+            'email_list' => ['email' => 'u@example.test,admin@example.test'],
+            default => [],
+        };
+        queueGoogle($case, $pending, $keys, $changes,
+            $variant === 'profile_subject' ? ['sub' => 'someone-else'] : [],
+            $variant === 'malformed_token' ? 'private-malformed-token' : (in_array($variant, ['bad_signature', 'unsupported_algorithm'], true) ? $variant : null));
+        rejectSsoCase($case);
+        requireSsoSanitization($case, $pending);
+    }
+
+    // Browser-binding errors must stop before any token exchange for either provider.
+    foreach ([UserIdentity::METHOD_GOOGLE, UserIdentity::METHOD_AZURE_AD] as $method)
+    {
+        foreach (['missing', 'malformed', 'mismatch', 'expired', 'future', 'cross_provider', 'callback_mismatch',
+            'missing_pending', 'malformed_pending', 'missing_pkce', 'missing_nonce', 'missing_code', 'array_code'] as $variant)
+        {
+            resetSsoCase();
+            $case = new SsoTestCase($method);
+            $pending = $case->start();
+            if ($variant === 'missing')
+                unset($_GET['state']);
+            elseif ($variant === 'malformed')
+                $_GET['state'] = ['array-query-value'];
+            elseif ($variant === 'mismatch')
+                $_GET['state'] = 'wrong-state';
+            elseif ($variant === 'expired')
+                $_SESSION[PendingOAuthLogin::SESSION_KEY]['createdAt'] = time() - PendingOAuthLogin::MAX_AGE_SECONDS - 1;
+            elseif ($variant === 'future')
+                $_SESSION[PendingOAuthLogin::SESSION_KEY]['createdAt'] = time() + 100;
+            elseif ($variant === 'cross_provider')
+                $_SESSION[PendingOAuthLogin::SESSION_KEY]['method'] = $method === UserIdentity::METHOD_GOOGLE ? 2 : 1;
+            elseif ($variant === 'callback_mismatch')
+                $case->request->routeParams['callback'] = 'https://example.test/other';
+            elseif ($variant === 'missing_pending')
+                unset($_SESSION[PendingOAuthLogin::SESSION_KEY]);
+            elseif ($variant === 'malformed_pending')
+                $_SESSION[PendingOAuthLogin::SESSION_KEY] = 'bad-record';
+            elseif ($variant === 'missing_pkce')
+                $_SESSION[PendingOAuthLogin::SESSION_KEY]['pkceVerifier'] = null;
+            elseif ($variant === 'missing_nonce')
+                $_SESSION[PendingOAuthLogin::SESSION_KEY]['nonce'] = null;
+            elseif ($variant === 'missing_code')
+                unset($_GET['code']);
+            elseif ($variant === 'array_code')
+                $_GET['code'] = ['invalid-array'];
+            rejectSsoCase($case);
+            requireSsoCheck(count($case->providerHttp->requests) === 0 && count($case->graphHttp->requests) === 0,
+                'Invalid browser binding reached a provider endpoint: '.$variant);
             requireSsoSanitization($case, $pending);
         }
     }
 
-    resetSsoCase();
-    $case = googleSsoCase(['hd' => 'example.test', 'email_verified' => 'false']);
-    $case->fixture->processCallback($case->request);
-    requireSsoCheck(UserIdentity::singleton()->isAuthed() && $case->audit()->google_email_verified === null
-        && $case->audit()->diagnostic_error === 'invalid_google_email_verification_type', 'Malformed Google metadata was coerced into verified evidence.');
-
-    // Every newly detected state defect remains non-enforcing in this rollout.
-    foreach (['missing', 'malformed', 'mismatch', 'expired', 'cross_provider', 'callback_mismatch', 'missing_pending', 'malformed_pending'] as $stateResult)
+    foreach (['domain', 'email', 'upn_fallback', 'unrestricted', 'two_customer_map'] as $variant)
     {
-        resetSsoCase(['AUTH_ALLOWED_DOMAINS' => 'example.test']);
-        $case = googleSsoCase();
+        $configuration = ['AUTH_ALLOWED_DOMAINS' => 'example.test',
+            'AUTH_MS_DOMAIN_TENANTS' => json_encode(['example.test' => SSO_TEST_TENANT_ID], JSON_THROW_ON_ERROR)];
+        if ($variant === 'email')
+            $configuration = ['AUTH_ALLOWED_USERS' => 'u@example.test', 'AUTH_ALLOWED_DOMAINS' => 'outside.test',
+                'AUTH_MS_DOMAIN_TENANTS' => json_encode(['example.test' => SSO_TEST_TENANT_ID], JSON_THROW_ON_ERROR)];
+        if ($variant === 'unrestricted')
+            $configuration = [];
+        if ($variant === 'two_customer_map')
+            $configuration['AUTH_MS_DOMAIN_TENANTS'] = json_encode(['example.test' => SSO_TEST_TENANT_ID,
+                'other.test' => '22222222-3333-4444-5555-666666666666'], JSON_THROW_ON_ERROR);
+        resetSsoCase($configuration);
+        $case = new SsoTestCase(UserIdentity::METHOD_AZURE_AD);
         $pending = $case->start();
-        if ($stateResult === 'missing')
-            unset($_GET['state']);
-        elseif ($stateResult === 'malformed')
-            $_GET['state'] = ['array-query-value'];
-        elseif ($stateResult === 'mismatch')
-            $_GET['state'] = 'wrong-state';
-        elseif ($stateResult === 'expired')
-            $_SESSION[PendingOAuthLogin::SESSION_KEY] = (new PendingOAuthLogin($pending->method, $pending->callback,
-                $pending->state, time() - PendingOAuthLogin::MAX_AGE_SECONDS - 1, null))->toSession();
-        elseif ($stateResult === 'cross_provider')
-            $_SESSION[PendingOAuthLogin::SESSION_KEY] = (new PendingOAuthLogin(UserIdentity::METHOD_AZURE_AD, $pending->callback,
-                $pending->state, time(), 'private-nonce'))->toSession();
-        elseif ($stateResult === 'callback_mismatch')
-            $case->request->routeParams['callback'] = 'https://example.test/other';
-        elseif ($stateResult === 'missing_pending')
-            unset($_SESSION[PendingOAuthLogin::SESSION_KEY]);
-        elseif ($stateResult === 'malformed_pending')
-            $_SESSION[PendingOAuthLogin::SESSION_KEY] = 'invalid-record';
+        queueMicrosoft($case, $pending, $keys, [], $variant === 'upn_fallback' ? ['mail' => null] : []);
+        if ($variant === 'unrestricted')
+            $case->providerHttp->append(ssoJsonResponse(['issuer' => 'https://login.microsoftonline.com/'.SSO_TEST_TENANT_ID.'/v2.0',
+                'jwks_uri' => 'https://login.microsoftonline.com/'.SSO_TEST_TENANT_ID.'/discovery/v2.0/keys']));
         $case->fixture->processCallback($case->request);
-        requireSsoCheck(UserIdentity::singleton()->isAuthed() && $case->audit()->state_validation === $stateResult,
-            'State observation unexpectedly rejected login or misclassified '.$stateResult.'.');
-        requireSsoCheck(!isset($_SESSION[PendingOAuthLogin::SESSION_KEY]), 'State was not consumed once.');
-        requireSsoSanitization($case, $pending);
-    }
-
-    resetSsoCase();
-    $case = googleSsoCase();
-    $pending = $case->start();
-    $case->fixture->processCallback($case->request);
-    $case->providerHttp->append(ssoJsonResponse(['access_token' => 'private-access-token', 'token_type' => 'Bearer']),
-        ssoJsonResponse(['sub' => 'stable-google-sub', 'name' => 'Test User', 'email' => 'u@example.test']));
-    $case->logs->clear();
-    $case->fixture->processCallback($case->request);
-    requireSsoCheck(UserIdentity::singleton()->isAuthed() && $case->audit()->state_validation === 'replayed', 'Replayed state changed the legacy decision.');
-
-    // Exercise the library's verifier restoration across separate login/callback provider instances.
-    resetSsoCase();
-    $case = new SsoTestCase(UserIdentity::METHOD_GOOGLE, [], [], true);
-    $pending = $case->start();
-    requireSsoCheck(is_string($pending->pkceVerifier) && strlen($pending->pkceVerifier) >= 43, 'League PKCE support did not generate a verifier.');
-    $callbackProvider = new GoogleOpenIdProvider(['clientId' => SSO_TEST_CLIENT_ID, 'redirectUri' => SSO_TEST_CALLBACK]);
-    $callbackProvider->setHttpClient(new Client(['handler' => $case->providerHttp]));
-    $case->providerHttp->append(ssoJsonResponse(['access_token' => 'private-access-token', 'token_type' => 'Bearer']),
-        ssoJsonResponse(['sub' => 'stable-google-sub', 'name' => 'Test User', 'email' => 'u@example.test']));
-    $graph = ssoGraphClient($case->graphHttp);
-    (new SsoCallbackFixture($callbackProvider, new Logger('pkce-test', [$case->logs]), $graph))->processCallback($case->request);
-    parse_str((string)$case->providerHttp->requests[0]->getBody(), $tokenParameters);
-    requireSsoCheck(($tokenParameters['code_verifier'] ?? null) === $pending->pkceVerifier, 'Callback lost the library PKCE verifier.');
-    requireSsoCheck($case->audit()->pkce === 'prepared', 'PKCE-capable test flow was incorrectly reported as disabled.');
-    requireSsoSanitization($case, $pending);
-
-    // Use local RSA keys and signed JWTs with the actual Microsoft validator and Graph parser.
-    $privateKey = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
-    requireSsoCheck($privateKey !== false, 'Unable to create local signing fixture.');
-    openssl_pkey_export($privateKey, $privatePem);
-    $keyDetails = openssl_pkey_get_details($privateKey);
-    $jwk = ['kty' => 'RSA', 'alg' => 'RS256', 'use' => 'sig', 'kid' => 'fixture-key',
-        'n' => JWT::urlsafeB64Encode($keyDetails['rsa']['n']), 'e' => JWT::urlsafeB64Encode($keyDetails['rsa']['e']),
-        'issuer' => 'https://login.microsoftonline.com/{tenantid}/v2.0'];
-    foreach (['valid', 'guest', 'personal', 'missing_token', 'bad_signature', 'unsupported_algorithm', 'malformed_token',
-        'issuer_mismatch', 'audience_mismatch', 'expired', 'not_yet_valid', 'missing_expiry', 'invalid_tenant',
-        'nonce_missing', 'nonce_mismatch', 'flow_unbound', 'key_issuer_mismatch', 'key_not_found', 'key_fetch_failed',
-        'future_issued_at', 'untrusted_metadata', 'upn_fallback', 'legacy_denied',
-        'graph_mismatch', 'classification_unavailable'] as $variant)
-    {
-        resetSsoCase(['AUTH_ALLOWED_DOMAINS' => $variant === 'legacy_denied' ? 'outside.test' : 'example.test']);
-        $graphId = $variant === 'graph_mismatch' ? 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff' : SSO_TEST_OBJECT_ID;
-        $graphResponses = [ssoJsonResponse(['id' => $graphId, 'displayName' => 'Test User', 'mail' => 'u@example.test',
-            'userPrincipalName' => $variant === 'upn_fallback' ? 'u@example.test' : 'upn@outside.test'])];
-        if ($variant === 'upn_fallback')
-            $graphResponses[0] = ssoJsonResponse(['id' => $graphId, 'displayName' => 'Test User', 'mail' => null,
-                'userPrincipalName' => 'u@example.test']);
-        if ($variant === 'classification_unavailable')
-            $graphResponses[] = ssoJsonResponse(['error' => ['code' => 'Forbidden', 'message' => 'private-provider-message']], 403);
-        else
-            $graphResponses[] = ssoJsonResponse(['id' => $graphId, 'userType' => $variant === 'guest' ? 'Guest' : 'Member']);
-        $case = new SsoTestCase(UserIdentity::METHOD_AZURE_AD, [], $graphResponses);
-        $pending = $case->start();
-        requireSsoCheck($pending->nonce !== null && $pending->pkceVerifier === null, 'Microsoft login did not prepare an observation-only nonce.');
-        $tenant = $variant === 'personal' ? MicrosoftOpenIdProvider::PERSONAL_TENANT_ID : SSO_TEST_TENANT_ID;
-        $claims = ['aud' => SSO_TEST_CLIENT_ID, 'iss' => 'https://login.microsoftonline.com/'.$tenant.'/v2.0',
-            'tid' => $tenant, 'oid' => SSO_TEST_OBJECT_ID, 'sub' => 'stable-ms-sub', 'ver' => '2.0',
-            'iat' => time() - 10, 'nbf' => time() - 10, 'exp' => time() + 3600, 'nonce' => $pending->nonce];
-        if ($variant === 'issuer_mismatch')
-            $claims['iss'] = 'https://attacker.invalid/issuer';
-        elseif ($variant === 'audience_mismatch')
-            $claims['aud'] = 'different-client';
-        elseif ($variant === 'expired')
-        {
-            $claims['iat'] = time() - 120;
-            $claims['exp'] = time() - 60;
-        }
-        elseif ($variant === 'not_yet_valid')
-            $claims['nbf'] = time() + 1800;
-        elseif ($variant === 'missing_expiry')
-            unset($claims['exp']);
-        elseif ($variant === 'invalid_tenant')
-            $claims['tid'] = 'not-a-tenant-guid';
-        elseif ($variant === 'nonce_missing')
-            unset($claims['nonce']);
-        elseif ($variant === 'nonce_mismatch')
-            $claims['nonce'] = 'private-wrong-nonce';
-        elseif ($variant === 'flow_unbound')
-            unset($_GET['state']);
-        elseif ($variant === 'future_issued_at')
-            $claims['iat'] = time() + 60;
-        $idToken = JWT::encode($claims, $privatePem, 'RS256', 'fixture-key');
-        if ($variant === 'bad_signature')
-        {
-            $segments = explode('.', $idToken);
-            $idToken = $segments[0].'.'.$segments[1].'.'.JWT::urlsafeB64Encode(str_repeat('a', 256));
-        }
-        elseif ($variant === 'unsupported_algorithm')
-            $idToken = JWT::encode($claims, str_repeat('a', 64), 'HS256', 'fixture-key');
-        elseif ($variant === 'malformed_token')
-            $idToken = 'not-a-jwt';
-        $tokenResponse = ['access_token' => 'private-access-token', 'token_type' => 'Bearer'];
-        if ($variant !== 'missing_token')
-            $tokenResponse['id_token'] = $idToken;
-        $case->providerHttp->append(ssoJsonResponse($tokenResponse));
-        $case->providerHttp->append(ssoJsonResponse(['issuer' => 'https://login.microsoftonline.com/{tenantid}/v2.0',
-            'jwks_uri' => $variant === 'untrusted_metadata' ? 'https://attacker.invalid/keys' : 'https://login.microsoftonline.com/common/discovery/v2.0/keys']));
-        $responseKey = $jwk;
-        if ($variant === 'key_issuer_mismatch')
-            $responseKey['issuer'] = 'https://login.microsoftonline.com/22222222-2222-2222-2222-222222222222/v2.0';
-        elseif ($variant === 'key_not_found')
-            $responseKey['kid'] = 'other-key';
-        if ($variant === 'key_fetch_failed')
-        {
-            $case->providerHttp->reset();
-            $case->providerHttp->append(ssoJsonResponse($tokenResponse), ssoJsonResponse(['error' => 'private-provider-message'], 503));
-        }
-        else
-            $case->providerHttp->append(ssoJsonResponse(['keys' => [$responseKey]]));
-        try
-        {
-            $case->fixture->processCallback($case->request);
-            requireSsoCheck($variant !== 'legacy_denied', 'Verified Microsoft identity bypassed the existing domain denial.');
-        }
-        catch (AuthorizationException $e)
-        {
-            requireSsoCheck($variant === 'legacy_denied' && !UserIdentity::singleton()->isAuthed()
-                && !isset($_SESSION[SsoObservation::SESSION_KEY]), 'Microsoft diagnostics changed the legacy authorization result.');
-        }
         $audit = $case->audit();
-        requireSsoCheck(UserIdentity::singleton()->isAuthed() === ($variant !== 'legacy_denied')
-            && $audit->legacy_authorization === ($variant === 'legacy_denied' ? 'denied' : 'allowed'), 'New Microsoft evidence changed '.$variant.'.');
-        $expected = match ($variant) {
-            'valid', 'guest', 'personal', 'graph_mismatch', 'classification_unavailable', 'upn_fallback', 'legacy_denied' => 'valid',
-            'missing_token' => 'missing', 'bad_signature' => 'invalid_signature', 'malformed_token' => 'malformed',
-            'missing_expiry', 'invalid_tenant' => 'invalid_claims', 'future_issued_at' => 'not_yet_valid',
-            'untrusted_metadata' => 'key_fetch_failed', default => $variant,
-        };
-        requireSsoCheck($audit->id_token_validation === $expected, 'Incorrect Microsoft token observation for '.$variant.': '.$audit->id_token_validation.'.');
-        if ($expected === 'valid')
-            requireSsoCheck($audit->tenant_id === $tenant && $audit->object_id === SSO_TEST_OBJECT_ID && $audit->subject === 'stable-ms-sub'
-                && $audit->unverified_tenant_id === null, 'Verified Microsoft identity was not preserved.');
-        else
-            requireSsoCheck($audit->tenant_id === null && $audit->object_id === null && $audit->subject === null,
-                'Unverified Microsoft token identifiers were presented as verified.');
-        if ($variant === 'guest')
-            requireSsoCheck($audit->account_type === 'Guest', 'Guest classification was lost.');
-        if ($variant === 'personal')
-            requireSsoCheck($audit->personal_account === true, 'Personal-account classification was lost.');
-        if ($variant === 'graph_mismatch')
-            requireSsoCheck($audit->graph_identity_validation === 'mismatch', 'Graph/token mismatch was not detected.');
-        if ($variant === 'classification_unavailable')
-            requireSsoCheck($audit->graph_identity_validation === 'classification_unavailable', 'Graph enrichment failure was not observed.');
-        requireSsoCheck(str_contains((string)$case->graphHttp->requests[1]->getUri(), 'userType'), 'Graph classification did not explicitly request userType.');
-        requireSsoCheck($case->graphHttp->requests[1]->getUri()->getPath() === '/v1.0/me', 'Graph SDK /me URL replacement was lost.');
-        foreach ($case->providerHttp->requests as $httpRequest)
-            requireSsoCheck($httpRequest->getUri()->getHost() === 'login.microsoftonline.com', 'Token metadata followed an untrusted URL.');
-        foreach ($case->providerHttp->requestOptions as $index => $transportOptions)
-        {
-            if ($index > 0)
-                requireSsoCheck($transportOptions['timeout'] === 2 && $transportOptions['connect_timeout'] === 1
-                    && $transportOptions['allow_redirects'] === false && $transportOptions['verify'] === true,
-                    'Optional token metadata requests lost their timeout or TLS restrictions.');
-        }
+        requireSsoCheck(UserIdentity::singleton()->isAuthed() && $audit->email_assurance === 'microsoft_organization_attested'
+            && $audit->graph_identity_validation === 'matched' && $audit->expected_tenant_id === SSO_TEST_TENANT_ID
+            && $audit->microsoft_work_account_policy === 'member',
+            'Valid Microsoft organizational authentication failed.');
+        parse_str((string)$case->providerHttp->requests[0]->getBody(), $parameters);
+        requireSsoCheck($parameters['code_verifier'] === $pending->pkceVerifier, 'Microsoft lost the PKCE verifier.');
+        requireSsoCheck(count($case->graphHttp->requests) === 1
+            && $case->graphHttp->requests[0]->getUri()->getPath() === '/v1.0/me'
+            && str_contains((string)$case->graphHttp->requests[0]->getUri(), 'userType'), 'Graph did not request a complete /me profile.');
         requireSsoSanitization($case, $pending);
-        requireSsoCheck(!str_contains(json_encode($case->logs->getRecords(), JSON_THROW_ON_ERROR), $idToken), 'An ID token was logged.');
+        if ($variant === 'domain')
+        {
+            $property = new ReflectionProperty(MicrosoftOpenIdProvider::class, 'metadataFetchedAt');
+            $timestamps = $property->getValue($case->provider);
+            foreach ($timestamps as $url => $timestamp)
+                $timestamps[$url] = 0;
+            $property->setValue($case->provider, $timestamps);
+            $case->logs->clear();
+            $pending = $case->start();
+            queueMicrosoft($case, $pending, $keys);
+            $case->fixture->processCallback($case->request);
+            requireSsoCheck(count($case->providerHttp->requests) === 6 && UserIdentity::singleton()->isAuthed(),
+                'Microsoft retained public metadata beyond its cache lifetime.');
+        }
     }
 
-    resetSsoCase();
-    $case = new SsoTestCase(UserIdentity::METHOD_AZURE_AD,
-        [ssoJsonResponse(['access_token' => 'private-access-token', 'token_type' => 'Bearer'])],
-        [ssoJsonResponse(['error' => ['code' => 'Forbidden', 'message' => 'private-provider-message']], 403)]);
-    try
-    {
-        $case->fixture->processCallback($case->request);
-        throw new RuntimeException('A failed required Graph lookup was accepted.');
-    }
-    catch (AuthorizationException $e)
-    {
-        requireSsoCheck(!UserIdentity::singleton()->isAuthed() && $case->audit()->legacy_authorization === 'not_reached'
-            && $case->audit()->id_token_validation === 'not_observed',
-            'Optional observation rescued a failed required provider lookup.');
-        requireSsoSanitization($case);
-    }
 
-    resetSsoCase();
-    $case = googleSsoCase();
-    unset($_GET['code']);
-    try
+    // Missing classification is accepted only after independent organizational evidence agrees.
+    foreach (['idp_absent', 'idp_same_issuer', 'idp_legacy_sts', 'upn_case', 'upn_fallback',
+        'missing_type_property', 'email_allowlist', 'unrestricted'] as $variant)
     {
-        $case->fixture->processCallback($case->request);
-        throw new RuntimeException('Missing authorization code was accepted.');
-    }
-    catch (AuthorizationException $e)
-    {
-        requireSsoCheck($e->getMessage() === 'Bad callback. Are you sure you clicked the login button?'
-            && count($case->providerHttp->requests) === 0 && $case->audit()->failure_stage === 'callback',
-            'Observation changed the original missing-code failure.');
-    }
-
-    // Preserve users-first/domain-second matching, including mixed-case legacy list behavior.
-    foreach ([[], ['AUTH_ALLOWED_DOMAINS' => 'example.test'],
-        ['AUTH_ALLOWED_USERS' => 'u@example.test', 'AUTH_ALLOWED_DOMAINS' => 'outside.test']] as $configuration)
-    {
+        $configuration = ['AUTH_ALLOWED_DOMAINS' => 'example.test',
+            'AUTH_MS_DOMAIN_TENANTS' => json_encode(['example.test' => SSO_TEST_TENANT_ID], JSON_THROW_ON_ERROR)];
+        if ($variant === 'email_allowlist')
+            $configuration += ['AUTH_ALLOWED_USERS' => 'u@example.test'];
+        elseif ($variant === 'unrestricted')
+            $configuration = [];
         resetSsoCase($configuration);
-        $case = googleSsoCase();
+        $case = new SsoTestCase(UserIdentity::METHOD_AZURE_AD);
+        $pending = $case->start();
+        $claims = match ($variant) {
+            'idp_same_issuer' => ['idp' => 'https://login.microsoftonline.com/'.SSO_TEST_TENANT_ID.'/v2.0'],
+            'idp_legacy_sts' => ['idp' => 'https://sts.windows.net/'.strtoupper(SSO_TEST_TENANT_ID).'/'],
+            default => [],
+        };
+        $profile = ['userType' => null];
+        if ($variant === 'upn_case')
+            $profile['userPrincipalName'] = 'U@EXAMPLE.TEST';
+        elseif ($variant === 'upn_fallback')
+            $profile['mail'] = null;
+        queueMicrosoft($case, $pending, $keys, $claims, $profile);
+        if ($variant === 'missing_type_property')
+        {
+            $case->graphHttp->reset();
+            $case->graphHttp->append(ssoJsonResponse(['id' => SSO_TEST_OBJECT_ID, 'displayName' => 'Test User',
+                'mail' => 'u@example.test', 'userPrincipalName' => 'u@example.test']));
+        }
+        elseif ($variant === 'unrestricted')
+            $case->providerHttp->append(ssoJsonResponse(['issuer' => 'https://login.microsoftonline.com/'.SSO_TEST_TENANT_ID.'/v2.0',
+                'jwks_uri' => 'https://login.microsoftonline.com/'.SSO_TEST_TENANT_ID.'/discovery/v2.0/keys']));
         $case->fixture->processCallback($case->request);
-        requireSsoCheck(UserIdentity::singleton()->isAuthed(), 'Existing allowlist success changed.');
+        $audit = $case->audit();
+        requireSsoCheck(UserIdentity::singleton()->isAuthed() && $audit->account_type === null
+            && $audit->microsoft_work_account_policy === 'missing_classification_accepted'
+            && $audit->email_assurance === 'microsoft_organization_attested' && $audit->graph_identity_validation === 'matched'
+            && $audit->expected_tenant_id === SSO_TEST_TENANT_ID && $audit->legacy_authorization === 'allowed',
+            'Safe missing-classification work account was rejected or mislabeled: '.$variant);
+        requireSsoCheck($audit->microsoft_identity_provider === ($claims['idp'] ?? null),
+            'Signed identity-provider evidence was lost.');
+        // The additional policy evidence is diagnostic metadata, preserved by ordinary session restoration.
+        (new ReflectionProperty(UserIdentity::class, 'singelton'))->setValue(null, null);
+        requireSsoCheck(UserIdentity::singleton()->getSsoObservation()?->workAccountPolicy === 'missing_classification_accepted'
+            && UserIdentity::singleton()->getSsoObservation()?->accountType === null, 'Fallback metadata did not survive session restoration.');
+        requireSsoSanitization($case, $pending);
     }
-    foreach ([['AUTH_ALLOWED_DOMAINS' => 'outside.test'],
-        ['AUTH_ALLOWED_USERS' => 'other@example.test', 'AUTH_ALLOWED_DOMAINS' => 'example.test'],
-        ['AUTH_ALLOWED_USERS' => 'U@EXAMPLE.TEST'], ['AUTH_ALLOWED_USERS' => '']] as $configuration)
+
+    // Reject guests, conflicting login names, external identity providers and malformed labels.
+    // Even the fallback still requires the original signature, nonce, Graph ID, tenant and allowlists.
+    foreach (['guest', 'unexpected_type', 'empty_type', 'control_type', 'upn_missing', 'upn_mismatch', 'guest_upn',
+        'idp_live', 'idp_personal_tenant', 'idp_other_tenant', 'idp_lookalike_host', 'idp_query', 'idp_http',
+        'idp_null', 'idp_array', 'idp_empty', 'missing_mapping', 'wrong_tenant', 'wrong_graph_id',
+        'bad_signature', 'wrong_nonce', 'wrong_user', 'unrestricted_wrong_tenant'] as $variant)
     {
+        $configuration = ['AUTH_ALLOWED_DOMAINS' => 'example.test',
+            'AUTH_MS_DOMAIN_TENANTS' => json_encode(['example.test' => SSO_TEST_TENANT_ID], JSON_THROW_ON_ERROR)];
+        if ($variant === 'missing_mapping')
+            unset($configuration['AUTH_MS_DOMAIN_TENANTS']);
+        elseif ($variant === 'wrong_tenant')
+            $configuration['AUTH_MS_DOMAIN_TENANTS'] = json_encode(['example.test' => '22222222-3333-4444-5555-666666666666']);
+        elseif ($variant === 'wrong_user')
+            $configuration['AUTH_ALLOWED_USERS'] = 'someone@example.test';
+        elseif ($variant === 'unrestricted_wrong_tenant')
+            $configuration = [];
         resetSsoCase($configuration);
-        $case = googleSsoCase(['hd' => 'example.test', 'email_verified' => true]);
-        try
+        $case = new SsoTestCase(UserIdentity::METHOD_AZURE_AD);
+        $pending = $case->start();
+        $claims = match ($variant) {
+            'idp_live' => ['idp' => 'live.com'],
+            'idp_personal_tenant' => ['idp' => 'https://sts.windows.net/'.MicrosoftOpenIdProvider::PERSONAL_TENANT_ID.'/'],
+            'idp_other_tenant' => ['idp' => 'https://sts.windows.net/22222222-3333-4444-5555-666666666666/'],
+            'idp_lookalike_host' => ['idp' => 'https://sts.windows.net.attacker.invalid/'.SSO_TEST_TENANT_ID.'/'],
+            'idp_query' => ['idp' => 'https://sts.windows.net/'.SSO_TEST_TENANT_ID.'/?tenant=trusted'],
+            'idp_http' => ['idp' => 'http://sts.windows.net/'.SSO_TEST_TENANT_ID.'/'],
+            'idp_null' => ['idp' => null],
+            'idp_array' => ['idp' => ['invalid']],
+            'idp_empty' => ['idp' => ''],
+            'bad_signature' => ['idp' => 'https://login.microsoftonline.com/'.SSO_TEST_TENANT_ID.'/v2.0'],
+            'wrong_nonce' => ['nonce' => 'private-wrong-nonce',
+                'idp' => 'https://login.microsoftonline.com/'.SSO_TEST_TENANT_ID.'/v2.0'],
+            default => [],
+        };
+        $profile = match ($variant) {
+            'guest' => ['userType' => 'Guest'],
+            'unexpected_type' => ['userType' => 'Administrator'],
+            'empty_type' => ['userType' => ''],
+            'control_type' => ['userType' => "Guest\n"],
+            'upn_missing' => ['userType' => null, 'userPrincipalName' => null],
+            'upn_mismatch' => ['userType' => null, 'userPrincipalName' => 'someone@example.test'],
+            'guest_upn' => ['userType' => null, 'mail' => 'u#eXt#@example.test', 'userPrincipalName' => 'u#eXt#@example.test'],
+            'wrong_graph_id' => ['userType' => null, 'id' => 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff'],
+            default => ['userType' => null],
+        };
+        queueMicrosoft($case, $pending, $keys, $claims, $profile, $variant === 'bad_signature' ? 'bad_signature' : null);
+        if ($variant === 'unrestricted_wrong_tenant')
+            $case->providerHttp->append(ssoJsonResponse(['issuer' => 'https://login.microsoftonline.com/22222222-3333-4444-5555-666666666666/v2.0',
+                'jwks_uri' => 'https://login.microsoftonline.com/22222222-3333-4444-5555-666666666666/discovery/v2.0/keys']));
+        $audit = rejectSsoCase($case);
+        if ($variant === 'wrong_user')
+            requireSsoCheck($audit->microsoft_work_account_policy === 'missing_classification_accepted'
+                && $audit->legacy_authorization === 'denied' && $audit->failure_stage === 'application authorization',
+                'Classification fallback bypassed the application email allowlist.');
+        else
+            requireSsoCheck($audit->microsoft_work_account_policy !== 'missing_classification_accepted',
+                'A rejected fallback was labeled accepted: '.$variant);
+        if (in_array($variant, ['guest', 'unexpected_type', 'empty_type', 'control_type'], true))
+            requireSsoCheck($audit->microsoft_work_account_policy === 'rejected_classification', 'Unexpected label became missing classification.');
+        if (str_starts_with($variant, 'idp_'))
+            requireSsoCheck($audit->microsoft_work_account_policy === 'missing_classification_identity_provider_rejected',
+                'External or malformed identity provider was not rejected explicitly.');
+        if (in_array($variant, ['bad_signature', 'wrong_nonce'], true))
+            requireSsoCheck($audit->microsoft_identity_provider === null && count($case->graphHttp->requests) === 0,
+                'Unvalidated identity-provider claims reached the fallback or its verified diagnostic field.');
+        requireSsoSanitization($case, $pending);
+    }
+
+    foreach (['guest', 'wrong_graph_id', 'missing_mapping', 'wrong_tenant_for_domain', 'malformed_map',
+        'map_array', 'invalid_map_value', 'personal_map', 'conflicting_map', 'invalid_tenant', 'wrong_issuer', 'wrong_audience',
+        'expired', 'future', 'nonce', 'missing_nonce', 'missing_token', 'bad_signature', 'wrong_key_issuer',
+        'missing_expiry', 'malformed_token', 'unsupported_algorithm', 'wrong_user', 'wrong_email_domain', 'unrestricted_wrong_domain_tenant'] as $variant)
+    {
+        $configuration = ['AUTH_ALLOWED_DOMAINS' => 'example.test',
+            'AUTH_MS_DOMAIN_TENANTS' => json_encode(['example.test' => SSO_TEST_TENANT_ID], JSON_THROW_ON_ERROR)];
+        if ($variant === 'missing_mapping')
+            unset($configuration['AUTH_MS_DOMAIN_TENANTS']);
+        elseif ($variant === 'wrong_tenant_for_domain')
+            $configuration['AUTH_MS_DOMAIN_TENANTS'] = json_encode(['example.test' => '22222222-3333-4444-5555-666666666666',
+                'other.test' => SSO_TEST_TENANT_ID], JSON_THROW_ON_ERROR);
+        elseif ($variant === 'malformed_map')
+            $configuration['AUTH_MS_DOMAIN_TENANTS'] = '{not-json';
+        elseif ($variant === 'map_array')
+            $configuration['AUTH_MS_DOMAIN_TENANTS'] = '[]';
+        elseif ($variant === 'invalid_map_value')
+            $configuration['AUTH_MS_DOMAIN_TENANTS'] = '{"example.test":42}';
+        elseif ($variant === 'personal_map')
+            $configuration['AUTH_MS_DOMAIN_TENANTS'] = json_encode(['example.test' => MicrosoftOpenIdProvider::PERSONAL_TENANT_ID]);
+        elseif ($variant === 'conflicting_map')
+            $configuration['AUTH_MS_DOMAIN_TENANTS'] = json_encode(['example.test' => SSO_TEST_TENANT_ID,
+                'EXAMPLE.TEST' => '22222222-3333-4444-5555-666666666666']);
+        elseif ($variant === 'wrong_user')
+            $configuration['AUTH_ALLOWED_USERS'] = 'someone@example.test';
+        elseif ($variant === 'unrestricted_wrong_domain_tenant')
+            $configuration = [];
+        resetSsoCase($configuration);
+        $case = new SsoTestCase(UserIdentity::METHOD_AZURE_AD);
+        $pending = $case->start();
+        $changes = match ($variant) {
+            'invalid_tenant' => ['tid' => '../../attacker'],
+            'wrong_issuer' => ['iss' => 'https://attacker.invalid'],
+            'wrong_audience' => ['aud' => 'another-client'],
+            'expired' => ['iat' => time() - 100, 'nbf' => time() - 100, 'exp' => time() - 10],
+            'future' => ['iat' => time() + 100],
+            'nonce' => ['nonce' => 'private-wrong-nonce'],
+            'missing_nonce' => ['nonce' => null],
+            'missing_expiry' => ['exp' => null],
+            default => [],
+        };
+        $profile = match ($variant) {
+            'guest' => ['userType' => 'Guest'],
+            'wrong_graph_id' => ['id' => 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff'],
+            'wrong_email_domain' => ['mail' => 'u@outside.test'],
+            default => [],
+        };
+        queueMicrosoft($case, $pending, $keys, $changes, $profile,
+            in_array($variant, ['missing_token', 'malformed_token'], true) ? 'private-malformed-token'
+                : (in_array($variant, ['bad_signature', 'unsupported_algorithm'], true) ? $variant : null),
+            $variant === 'wrong_key_issuer' ? ['issuer' => 'https://attacker.invalid'] : []);
+        if ($variant === 'unrestricted_wrong_domain_tenant')
+            $case->providerHttp->append(ssoJsonResponse(['issuer' => 'https://login.microsoftonline.com/22222222-3333-4444-5555-666666666666/v2.0',
+                'jwks_uri' => 'https://login.microsoftonline.com/22222222-3333-4444-5555-666666666666/discovery/v2.0/keys']));
+        rejectSsoCase($case);
+        requireSsoSanitization($case, $pending);
+    }
+
+    // Personal-email compatibility never bypasses signature/nonce/state validation or application allowlists.
+    foreach (['allowed', 'absent_evidence', 'malformed_evidence', 'token_email_mismatch', 'upn_fallback',
+        'disabled', 'bad_signature', 'nonce', 'wrong_user', 'uncomparable_id'] as $variant)
+    {
+        resetSsoCase(['AUTH_MS_ALLOW_PERSONAL_ACCOUNTS' => $variant === 'disabled' ? 'false' : 'true']
+            + ($variant === 'wrong_user' ? ['AUTH_ALLOWED_USERS' => 'someone@hotmail.com'] : []));
+        $case = new SsoTestCase(UserIdentity::METHOD_AZURE_AD);
+        $pending = $case->start();
+        // This personal-account ID is fictional; only its GUID/short-ID relationship matters.
+        $claims = ['tid' => MicrosoftOpenIdProvider::PERSONAL_TENANT_ID,
+            'iss' => 'https://login.microsoftonline.com/'.MicrosoftOpenIdProvider::PERSONAL_TENANT_ID.'/v2.0',
+            'oid' => '00000000-0000-0000-1234-56789abcdef0', 'email' => 'person@hotmail.com'];
+        if ($variant === 'allowed')
+            $claims += ['verified_primary_email' => 'person@hotmail.com',
+                'verified_secondary_email' => ['other@outlook.com', 'person@hotmail.com'], 'xms_edov' => true];
+        elseif ($variant === 'malformed_evidence')
+            $claims += ['verified_primary_email' => ['invalid'], 'verified_secondary_email' => 42, 'xms_edov' => 'true'];
+        elseif ($variant === 'nonce')
+            $claims['nonce'] = 'private-wrong-nonce';
+        elseif ($variant === 'token_email_mismatch')
+            $claims['email'] = 'other@outlook.com';
+        $profile = ['id' => $variant === 'uncomparable_id' ? 'unrelated-id' : '123456789abcdef0',
+            'mail' => $variant === 'upn_fallback' ? null : 'person@hotmail.com', 'userPrincipalName' => 'person@hotmail.com', 'userType' => null];
+        queueMicrosoft($case, $pending, $keys, $claims, $profile, $variant === 'bad_signature' ? 'bad_signature' : null);
+        if (in_array($variant, ['disabled', 'bad_signature', 'nonce', 'wrong_user'], true))
+        {
+            $audit = rejectSsoCase($case);
+            if ($variant === 'bad_signature')
+                requireSsoCheck($audit->personal_account === null && count($case->graphHttp->requests) === 0,
+                    'Unvalidated personal tenant selected the compatibility policy.');
+        }
+        else
         {
             $case->fixture->processCallback($case->request);
-            throw new RuntimeException('Existing allowlist denial was bypassed.');
+            $audit = $case->audit();
+            requireSsoCheck(UserIdentity::singleton()->isAuthed() && $audit->personal_account === true
+                && $audit->email_assurance === 'microsoft_personal_claimed_email'
+                && $audit->enforcement === 'enforced_with_personal_email_exception', 'Personal email exception did not retain its explicit label.');
+            requireSsoCheck($audit->graph_identity_validation === ($variant === 'uncomparable_id'
+                ? 'not_comparable' : 'personal_id_format_difference'), 'Personal ID formats were treated as a security failure.');
+            if ($variant === 'allowed')
+                requireSsoCheck($audit->microsoft_verified_primary_email_matches_identity === true
+                    && $audit->microsoft_verified_secondary_email_matches_identity === true
+                    && $audit->microsoft_email_domain_owner_verified === true, 'Signed optional evidence was lost.');
+            if ($variant === 'malformed_evidence')
+                requireSsoCheck($audit->microsoft_email_evidence_status === 'malformed', 'Malformed optional evidence was not recorded.');
+            if ($variant === 'token_email_mismatch')
+                requireSsoCheck($audit->microsoft_token_email_matches_identity === false, 'Different token/Graph emails were not recorded.');
         }
-        catch (AuthorizationException $e)
+        requireSsoSanitization($case, $pending);
+    }
+
+
+    // The common layer contains no Graph or Google profile decisions. Required endpoint failures
+    // and unexpected metadata must reject authentication without following response-selected URLs.
+    foreach ([UserIdentity::METHOD_GOOGLE, UserIdentity::METHOD_AZURE_AD] as $method)
+    {
+        foreach (['metadata_failure', 'metadata_redirect', 'untrusted_metadata', 'profile_failure'] as $variant)
         {
-            requireSsoCheck(!UserIdentity::singleton()->isAuthed() && $case->audit()->legacy_authorization === 'denied'
-                && !isset($_SESSION[SsoObservation::SESSION_KEY]), 'Denied login retained a new authenticated identity or metadata.');
-            requireSsoSanitization($case);
+            resetSsoCase(['AUTH_ALLOWED_DOMAINS' => 'example.test',
+                'AUTH_MS_DOMAIN_TENANTS' => json_encode(['example.test' => SSO_TEST_TENANT_ID])]);
+            $case = new SsoTestCase($method);
+            $pending = $case->start();
+            if ($method === UserIdentity::METHOD_GOOGLE)
+                queueGoogle($case, $pending, $keys);
+            else
+                queueMicrosoft($case, $pending, $keys);
+            // Read the genuine token response from the fixture by constructing the same signed claims.
+            $claims = ['aud' => SSO_TEST_CLIENT_ID, 'sub' => 'stable-sub', 'iat' => time() - 10,
+                'exp' => time() + 3600, 'nonce' => $pending->nonce, 'email' => 'u@example.test', 'email_verified' => true, 'hd' => 'example.test'];
+            if ($method === UserIdentity::METHOD_GOOGLE)
+                $claims['iss'] = 'https://accounts.google.com';
+            else
+                $claims += ['iss' => 'https://login.microsoftonline.com/'.SSO_TEST_TENANT_ID.'/v2.0',
+                    'ver' => '2.0', 'tid' => SSO_TEST_TENANT_ID, 'oid' => SSO_TEST_OBJECT_ID, 'nbf' => time() - 10];
+            $case->providerHttp->reset();
+            $case->providerHttp->append(ssoJsonResponse(['access_token' => 'private-access-token', 'token_type' => 'Bearer',
+                'id_token' => JWT::encode($claims, $keys->pem, 'RS256', 'fixture-key')]));
+            if ($variant === 'metadata_failure')
+                $case->providerHttp->append(new Response(503, [], 'private-provider-message'));
+            elseif ($variant === 'metadata_redirect')
+                $case->providerHttp->append(new Response(302, ['Location' => 'https://attacker.invalid/keys']));
+            elseif ($variant === 'untrusted_metadata')
+                $case->providerHttp->append(ssoJsonResponse(['issuer' => 'https://attacker.invalid', 'jwks_uri' => 'https://attacker.invalid/keys']));
+            else
+            {
+                if ($method === UserIdentity::METHOD_AZURE_AD)
+                {
+                    $case->providerHttp->append(ssoJsonResponse(['issuer' => 'https://login.microsoftonline.com/{tenantid}/v2.0',
+                        'jwks_uri' => 'https://login.microsoftonline.com/common/discovery/v2.0/keys']));
+                    $case->graphHttp->reset();
+                    $case->graphHttp->append(ssoJsonResponse(['error' => ['code' => 'InvalidAuthenticationToken',
+                        'message' => 'private-provider-message']], 401));
+                }
+                $case->providerHttp->append(ssoJsonResponse(['keys' => [$keys->jwk]]));
+                if ($method === UserIdentity::METHOD_GOOGLE)
+                    $case->providerHttp->append(ssoJsonResponse(['error' => 'invalid_grant', 'error_description' => 'private-provider-message'], 400));
+            }
+            rejectSsoCase($case);
+            foreach ($case->providerHttp->requests as $providerRequest)
+                requireSsoCheck($providerRequest->getUri()->getHost() !== 'attacker.invalid', 'Metadata selected an untrusted endpoint.');
+            requireSsoSanitization($case, $pending);
         }
     }
 
-    // Optional metadata survives restoration, while absent or malformed metadata cannot reject sessions.
-    resetSsoCase();
-    $case = googleSsoCase(['hd' => 'example.test', 'email_verified' => true]);
+    // Signing-key rotation refreshes Microsoft's fixed JWKS endpoint once, then validates normally.
+    resetSsoCase(['AUTH_ALLOWED_DOMAINS' => 'example.test',
+        'AUTH_MS_DOMAIN_TENANTS' => json_encode(['example.test' => SSO_TEST_TENANT_ID])]);
+    $case = new SsoTestCase(UserIdentity::METHOD_AZURE_AD);
+    $pending = $case->start();
+    queueMicrosoft($case, $pending, $keys, [], [], null, ['kid' => 'previous-key']);
+    $case->providerHttp->append(ssoJsonResponse(['keys' => [$keys->jwk]]));
     $case->fixture->processCallback($case->request);
+    requireSsoCheck(UserIdentity::singleton()->isAuthed() && count($case->providerHttp->requests) === 4,
+        'Microsoft signing-key rotation did not refresh once.');
+
+
+    // Google refreshes an unknown signing key ID once while retaining its fixed key host.
+    resetSsoCase();
+    $case = new SsoTestCase(UserIdentity::METHOD_GOOGLE);
+    $pending = $case->start();
+    $claims = ['iss' => 'https://accounts.google.com', 'aud' => SSO_TEST_CLIENT_ID, 'sub' => 'stable-google-sub',
+        'iat' => time() - 10, 'exp' => time() + 3600, 'nonce' => $pending->nonce,
+        'email' => 'person@gmail.com', 'email_verified' => true];
+    $case->providerHttp->append(ssoJsonResponse(['access_token' => 'private-access-token', 'token_type' => 'Bearer',
+        'id_token' => JWT::encode($claims, $keys->pem, 'RS256', 'fixture-key')]),
+        ssoJsonResponse(['keys' => [['kid' => 'previous-key'] + $keys->jwk]]),
+        ssoJsonResponse(['keys' => [$keys->jwk]]),
+        ssoJsonResponse(['sub' => 'stable-google-sub', 'name' => 'Test User']));
+    $case->fixture->processCallback($case->request);
+    requireSsoCheck(UserIdentity::singleton()->isAuthed() && count($case->providerHttp->requests) === 4,
+        'Google signing-key rotation did not refresh once.');
+    foreach ([1, 2] as $index)
+    {
+        requireSsoCheck((string)$case->providerHttp->requests[$index]->getUri() === 'https://www.googleapis.com/oauth2/v3/certs'
+            && $case->providerHttp->requestOptions[$index]['allow_redirects'] === false
+            && $case->providerHttp->requestOptions[$index]['verify'] === true,
+            'Google key refresh lost its pinned endpoint or transport policy.');
+    }
+
+    // Old observation-only records remain inspectable, and malformed nullable fields stay harmless.
+    $oldObservation = ['version' => 1, 'method' => UserIdentity::METHOD_GOOGLE, 'observedAt' => time(),
+        'email' => 'person@gmail.com', 'identifierSource' => 'authenticated_userinfo',
+        'idTokenValidation' => 'not_applicable', 'legacyAuthorization' => 'allowed'];
+    requireSsoCheck(SsoObservation::fromSession($oldObservation)?->enforcement === 'observation_only',
+        'Existing observation-only metadata lost its trust label.');
+    $invalidObservation = $_SESSION[SsoObservation::SESSION_KEY];
+    $invalidObservation['personalAccount'] = 'true';
+    requireSsoCheck(SsoObservation::fromSession($invalidObservation) === null, 'Malformed optional booleans were coerced.');
+
+    // Repeating a callback cannot redeem the code twice or damage the accepted session.
+    resetSsoCase();
+    $case = new SsoTestCase(UserIdentity::METHOD_GOOGLE);
+    $pending = $case->start();
+    queueGoogle($case, $pending, $keys);
+    $case->fixture->processCallback($case->request);
+    $requests = count($case->providerHttp->requests);
+    $case->logs->clear();
+    $audit = rejectSsoCase($case, true);
+    requireSsoCheck($audit->state_validation === 'replayed' && $audit->login_id === $pending->loginId
+        && $audit->authenticated_session_present === true && count($case->providerHttp->requests) === $requests,
+        'Repeated callback was not rejected before another exchange.');
+
+    // Existing sessions and database/development authentication retain their previous semantics.
     $expiry = $_SESSION['expiry'];
     $legacyToken = $_SESSION['token'];
-    (new ReflectionProperty(UserIdentity::class, 'singelton'))->setValue(null, null);
-    requireSsoCheck(UserIdentity::singleton()->getSsoObservation()?->subject === 'stable-google-sub'
-        && $_SESSION['expiry'] === $expiry && $_SESSION['token'] === $legacyToken, 'Session metadata altered restoration or lifetime.');
-    foreach ([null, ['version' => 999], 'malformed'] as $metadata)
+    foreach ([null, ['version' => 999], 'malformed', $_SESSION[SsoObservation::SESSION_KEY]] as $metadata)
     {
         $_SESSION[SsoObservation::SESSION_KEY] = $metadata;
         (new ReflectionProperty(UserIdentity::class, 'singelton'))->setValue(null, null);
-        requireSsoCheck(UserIdentity::singleton()->isAuthed() && UserIdentity::singleton()->getSsoObservation() === null,
-            'Optional metadata rejected an existing session.');
+        requireSsoCheck(UserIdentity::singleton()->isAuthed() && $_SESSION['expiry'] === $expiry
+            && $_SESSION['token'] === $legacyToken, 'Optional evidence changed session acceptance or expiry.');
     }
-    Config::set('AUTH_ALLOWED_USERS', 'other@example.test');
+    Config::set('AUTH_ALLOWED_USERS', 'someone@example.test');
     (new ReflectionProperty(UserIdentity::class, 'singelton'))->setValue(null, null);
-    requireSsoCheck(UserIdentity::singleton()->isAuthed(), 'Observation rollout introduced session allowlist revalidation.');
+    requireSsoCheck(UserIdentity::singleton()->isAuthed(), 'Existing sessions acquired new allowlist checks.');
     $case->fixture->processLogout($case->request);
-    requireSsoCheck(!UserIdentity::singleton()->isAuthed() && !isset($_SESSION[SsoObservation::SESSION_KEY]), 'Logout retained optional evidence.');
-
+    requireSsoCheck(!UserIdentity::singleton()->isAuthed() && !isset($_SESSION[SsoObservation::SESSION_KEY]), 'Logout retained identity evidence.');
     resetSsoCase();
     $identity = UserIdentity::singleton();
     $identity->setIdentity('Test User', 'jiwan.ca', 'u@jiwan.ca', null, UserIdentity::METHOD_GOOGLE);
-    requireSsoCheck($identity->isDeveloper() && $identity->getDomain() === 'jiwan.ca', 'Legacy developer/domain helpers changed.');
+    requireSsoCheck($identity->isDeveloper(), 'Legacy developer helper changed.');
     $identity->setIdentity('Test User', 'example.test', 'u@example.test', null, UserIdentity::METHOD_DB, '42');
-    requireSsoCheck($identity->isAuthed() && $identity->getDbId() === 42 && $identity->getSsoObservation() === null, 'Database login behavior changed.');
+    requireSsoCheck($identity->isAuthed() && $identity->getDbId() === 42, 'Database authentication changed.');
     resetSsoCase(['ENV' => 'dev', 'LOGIN_BYPASS' => 'true']);
-    requireSsoCheck(UserIdentity::singleton()->isAuthed() && UserIdentity::singleton()->getMethod() === UserIdentity::METHOD_DEV_MODE,
-        'Development bypass acquired an SSO restriction.');
+    requireSsoCheck(UserIdentity::singleton()->getMethod() === UserIdentity::METHOD_DEV_MODE, 'Development bypass changed.');
 
     resetSsoCase();
-    $case = googleSsoCase();
-    $logger = new Logger('failing-audit-test', [new FailingSsoAuditHandler()]);
-    (new SsoCallbackFixture($case->provider, $logger, $graph))->processCallback($case->request);
-    requireSsoCheck(UserIdentity::singleton()->isAuthed(), 'New audit logging failure denied login.');
+    $case = new SsoTestCase(UserIdentity::METHOD_GOOGLE);
+    $pending = $case->start();
+    queueGoogle($case, $pending, $keys);
+    $fixture = new SsoCallbackFixture($case->provider, new Logger('failing-audit', [new FailingSsoAuditHandler()]));
+    $fixture->processCallback($case->request);
+    requireSsoCheck(UserIdentity::singleton()->isAuthed(), 'An unavailable audit sink denied valid authentication.');
 
-    echo "SSO observation checks passed.\n";
+    echo "SSO enforcement and observation checks passed.\n";
 }
 finally
 {

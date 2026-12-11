@@ -67,13 +67,15 @@ try
 
     requireCompatibilityCheck((new Client()) instanceof Client, 'Guzzle client could not be constructed.');
     requireCompatibilityCheck((new PHPMailer()) instanceof PHPMailer, 'PHPMailer could not be constructed.');
+    // Supply a standalone logger because this dependency smoke test has no application config.
     requireCompatibilityCheck(
         (new GoogleOpenIdProvider(
             array(
                 'clientId'=>'compatibility-test',
                 'clientSecret'=>'compatibility-test',
                 'redirectUri'=>'https://example.test/callback'
-            )
+            ),
+            ['log' => new Logger('google-compatibility', [new NullHandler()])]
         )) instanceof GoogleOpenIdProvider,
         'Google OAuth provider could not be constructed.'
     );

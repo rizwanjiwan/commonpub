@@ -31,7 +31,9 @@
     "test": [
       "php tests/php85_compatibility.php",
       "php tests/oauth_callback.php",
-      "php tests/sso_observations.php"
+      "php tests/sso_observations.php",
+      "php tests/microsoft_domain_lookup.php",
+      "php tests/config_maps.php"
     ]
   },
   "config": {

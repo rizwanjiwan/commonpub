@@ -118,7 +118,8 @@ class UserIdentity
      * Set the identity using the existing email-first, domain-second allowlist behavior.
      *
      * AUTH_ALLOWED_USERS takes precedence over AUTH_ALLOWED_DOMAINS. Missing
-     * both permits every identity. SSO observations do not participate in this decision.
+     * both permits every identity accepted by its login mechanism. SSO providers
+     * validate before this method; optional observations never authorize a user.
      * @param string $name Name of the user.
      * @param string $domain Existing identity domain, normalized to lowercase.
      * @param string $email User's email, normalized to lowercase before allowlist matching.
@@ -233,7 +234,7 @@ class UserIdentity
         return $this->isAuthed;
     }
     /**
-     * Preserve the legacy domain-based developer helper during observation-only rollout.
+     * Preserve the application's existing domain-based developer helper after SSO validation.
      *
      * @return bool Existing domain comparison; this does not verify a provider role or membership.
      */
