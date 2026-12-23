@@ -15,11 +15,12 @@ DB_LOG_LOGIN=username
 DB_LOG_PASSWORD=password
 DB_LOG_DATABASE=log
 DB_LOG_TABLE=log
-#Optional MySQL SSL settings for the logging connection only. Use absolute paths to readable PEM files.
+#Optional MySQL SSL settings for the logging connection only. Use readable PEM files.
+#Paths are absolute or relative to the application root (the directory containing vendor/).
 #Leave these commented out to keep existing connections without SSL options.
-#DB_LOG_SSL_CA=/absolute/path/storage/mysql-certs/server-ca.pem
-#DB_LOG_SSL_CERT=/absolute/path/storage/mysql-certs/client-cert.pem
-#DB_LOG_SSL_KEY=/absolute/path/storage/mysql-certs/client-key.pem
+#DB_LOG_SSL_CA=storage/certs/ca-certificate.crt
+#DB_LOG_SSL_CERT=storage/certs/client.crt
+#DB_LOG_SSL_KEY=storage/certs/client.key
 #Server certificate verification defaults to true when omitted. Explicit false disables verification.
 #DB_LOG_SSL_VERIFY_SERVER_CERT=true
 #do you want to skip initializing the log table? Default is false

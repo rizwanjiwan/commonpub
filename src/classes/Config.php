@@ -17,6 +17,9 @@ class Config
 	 */
 	private static ?array $envVars=null;
 
+    // From vendor/rizwanjiwan/commonpub/src/classes to the default config's directory.
+    private const APPLICATION_ROOT_LEVELS=5;
+
     private static ?string $path=null;  //path to the config file
 
     /**
@@ -58,6 +61,23 @@ class Config
 
 
 	}
+
+    /**
+     * Resolve a file against the application root used by the default config.
+     *
+     * A custom config file or CONFIG_ENV changes the source of settings only.
+     * Leave file existence and readability checks to the caller.
+     *
+     * @param string $path Nonempty absolute or application-root-relative file path.
+     * @return string Absolute path, preserving an existing leading slash unchanged.
+     */
+    public static function resolveApplicationPath(string $path): string
+    {
+        if(str_starts_with($path, '/'))
+            return $path;
+
+        return dirname(__DIR__, self::APPLICATION_ROOT_LEVELS).'/'.$path;
+    }
 
 	/**
 	 * Get the full path to the tmp directory (starts and ends with a '/')

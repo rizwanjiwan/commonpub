@@ -212,7 +212,8 @@ class LogManager
      * Connect to the logging database with optional MySQL SSL constructor options.
      *
      * DB_LOG_* credentials never inherit application DB_* values. Certificate
-     * settings name readable PEM files using absolute paths. Server certificate
+     * settings name readable PEM files using absolute paths or paths relative
+     * to the application root, independent of the working directory. Server certificate
      * verification defaults to true; only an explicit false setting disables it.
      * SSL options must be supplied before PDO opens the connection.
      *
@@ -233,6 +234,8 @@ class LogManager
             $path=Config::get($setting);
             if($path!==false && $path!=='')
             {
+                // Resolve only supplied files. A missing file must fail before PDO connects.
+                $path=Config::resolveApplicationPath($path);
                 if(!is_file($path) || !is_readable($path))
                     throw new InvalidArgumentException($setting.' must refer to a readable PEM file.');
                 if(!defined($sslAttributePrefix.$suffix))

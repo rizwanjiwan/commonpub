@@ -12,9 +12,9 @@ Add these optional keys to the standard Commonpub configuration file or provide
 them through the existing `CONFIG_ENV=true` environment configuration:
 
 ```ini
-DB_LOG_SSL_CA=/absolute/path/storage/mysql-certs/server-ca.pem
-DB_LOG_SSL_CERT=/absolute/path/storage/mysql-certs/client-cert.pem
-DB_LOG_SSL_KEY=/absolute/path/storage/mysql-certs/client-key.pem
+DB_LOG_SSL_CA=storage/certs/ca-certificate.crt
+DB_LOG_SSL_CERT=storage/certs/client.crt
+DB_LOG_SSL_KEY=storage/certs/client.key
 DB_LOG_SSL_VERIFY_SERVER_CERT=true
 ```
 
@@ -28,7 +28,20 @@ DB_LOG_SSL_VERIFY_SERVER_CERT=true
    rejected. Setting it to `false` disables verification of the server certificate.
    It does not remove the server's client-certificate requirements.
 
-Use absolute paths inside the machine or container running PHP. PEM files must
+Paths starting with `/` are used unchanged. Relative paths start at the application
+root, five directories above `vendor/rizwanjiwan/commonpub/src/classes`. For example,
+the CA above resolves to `/home/woohoo/apps/clientportal/storage/certs/ca-certificate.crt`
+on a host with that application root and `/app/storage/certs/ca-certificate.crt`
+when the application is installed at `/app`.
+
+The working directory, a custom `Config::init()` file and environment-only
+configuration do not move the root. If a relative path previously depended on
+the working directory, update it to start at the application root or use an
+absolute path. This rule applies only to the three logging SSL files.
+`TMP_DIR` and `LOG_FILE` keep their existing path conventions.
+
+A missing or unreadable configured file fails before PDO connects. Commonpub
+does not retry a failed SSL connection without SSL options. PEM files must
 be readable by that PHP process. Do not put certificate contents into these keys.
 Missing or empty certificate settings are ignored. With all four SSL settings
 absent or empty, PDO receives no SSL options, preserving existing connections.
@@ -94,7 +107,7 @@ composer test:db-logger:php85
 ```
 
 The integration checks write/read a real `MySqlHandler` record, inspect that
-handler's session `Ssl_cipher`, and verify `utf8mb4`. They exercise a `REQUIRE X509`
+handler's session `Ssl_cipher` with both absolute and relative paths, and verify `utf8mb4`. They exercise a `REQUIRE X509`
 account, retention cleanup, the seven-day minimum, connections with absent/empty
 SSL settings, default and explicit server verification, explicit `false`, and
 file fallback after rejected SSL connections. Rejection cases include missing

@@ -84,6 +84,9 @@ function getDbLoggerMysqlConnection(Logger $logger): PDO
 set_error_handler('handleDbLoggerMysqlWarning');
 $root=sys_get_temp_dir().'/commonpub-db-logger-mysql-'.bin2hex(random_bytes(8));
 requireDbLoggerMysql(mkdir($root, 0700), 'Unable to create the integration log directory.');
+require_once __DIR__.'/db_logger_application.php';
+installDbLoggerConfig($root);
+$workingDirectory=getcwd();
 $configProperty=new ReflectionProperty(Config::class, 'envVars');
 $loggerProperty=new ReflectionProperty(LogManager::class, 'baseLogger');
 $originalConfig=$configProperty->getValue();
@@ -135,6 +138,23 @@ try
     requireDbLoggerMysql($record['message']===$message && $record['channel']==='ssl-integration'
         && (int)$record['level']===200 && $record['uid']!=='', 'MySqlHandler did not save the real log record and processor fields.');
 
+    // Use a different working directory for setup and retention, as a long-lived
+    // worker can change directories after creating its first logger.
+    symlink($certificates, $root.'/certs');
+    $relativeSsl=[
+        'DB_LOG_SSL_CA'=>'certs/ca.pem',
+        'DB_LOG_SSL_CERT'=>'certs/client-cert.pem',
+        'DB_LOG_SSL_KEY'=>'certs/client-key.pem',
+    ];
+    chdir($root.'/vendor');
+    configureDbLoggerMysql(array_merge($base, $relativeSsl, ['DB_LOG_SSL_VERIFY_SERVER_CERT'=>'']));
+    $relativeLogger=LogManager::createLogger('relative-ssl');
+    $relativePdo=getDbLoggerMysqlConnection($relativeLogger);
+    $relativeCipher=$relativePdo->query("SHOW SESSION STATUS LIKE 'Ssl_cipher'")->fetchColumn(1);
+    requireDbLoggerMysql(is_string($relativeCipher) && $relativeCipher!=='', 'Relative files did not negotiate SSL.');
+    $relativeLogger->info('Synthetic relative SSL record');
+    chdir($workingDirectory);
+
     $insert=$pdo->prepare('INSERT INTO logger_records (message, time) VALUES (?, ?)');
     $insert->execute(['expired-fixture', date('Y-m-d H:i:s', strtotime('-40 days'))]);
     $insert->execute(['recent-fixture', date('Y-m-d H:i:s', strtotime('-2 days'))]);
@@ -173,6 +193,13 @@ try
     // Negative handshakes may emit PDO/OpenSSL warnings before PDOException. The
     // named handler acknowledges those warnings, preserving PDO's actual failure path.
     $failures=[
+        // This account permits plaintext. A retry without SSL would incorrectly succeed.
+        'relative-wrong-ca'=>array_merge($base, $relativeSsl, [
+            'DB_LOG_LOGIN'=>'logger_plain', 'DB_LOG_SSL_CA'=>'certs/untrusted-ca.pem',
+        ]),
+        'relative-empty-verification'=>array_merge($base, $relativeSsl, [
+            'DB_LOG_HOST'=>getenv('COMMONPUB_LOGGER_TEST_MISMATCH_HOST'), 'DB_LOG_SSL_VERIFY_SERVER_CERT'=>'',
+        ]),
         'missing-client'=>array_merge($base, ['DB_LOG_SSL_CA'=>$ssl['DB_LOG_SSL_CA']]),
         'no-ssl'=> $base,
         'wrong-host-default'=>array_merge($base, $ssl, ['DB_LOG_HOST'=>getenv('COMMONPUB_LOGGER_TEST_MISMATCH_HOST')]),
@@ -201,7 +228,8 @@ try
         requireDbLoggerMysql(str_contains($output, 'DB Logger failed: PDOException') && str_contains($output, 'Synthetic fallback record'),
             $name.' lost the failure diagnostic or subsequent file record.');
         requireDbLoggerMysql(!str_contains($output, $base['DB_LOG_PASSWORD']) && !str_contains($output, $base['DB_PASSWORD'])
-            && !str_contains($output, 'BEGIN CERTIFICATE') && !str_contains($output, 'PRIVATE KEY') && !str_contains($output, $certificates),
+            && !str_contains($output, 'BEGIN CERTIFICATE') && !str_contains($output, 'PRIVATE KEY') && !str_contains($output, $certificates)
+            && !str_contains($output, 'certs/'),
             $name.' exposed credentials or certificate data in fallback diagnostics.');
         // Verify the maintenance path also fails rather than ignoring its SSL options.
         $rejected=false;
@@ -224,6 +252,8 @@ finally
         $current->close();
     $loggerProperty->setValue(null, $originalLogger);
     $configProperty->setValue(null, $originalConfig);
+    chdir($workingDirectory);
+    removeDbLoggerConfig($root);
     foreach(glob($root.'/*') as $file)
         unlink($file);
     rmdir($root);
