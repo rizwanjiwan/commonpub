@@ -61,6 +61,9 @@ SMTP_HOST=smtp.gmail.com
 SMTP_PORT=587
 SMTP_SECURE=tls
 
+#optional beanstalk host, if not provided will default to 127.0.0.1
+BEANSTALK_HOST=127.0.0.1
+
 #for sending slack messages via webhook
 SLACK_WEBHOOK_URL=token
 

@@ -16,6 +16,7 @@ use Pheanstalk\Contract\PheanstalkPublisherInterface;
 use Pheanstalk\Pheanstalk;
 use Pheanstalk\Values\Job;
 use Pheanstalk\Values\TubeName;
+use rizwanjiwan\common\classes\Config;
 use rizwanjiwan\common\classes\LogManager;
 use stdClass;
 
@@ -51,7 +52,7 @@ class JobPoolProcessor
      */
 	public function run()
 	{
-		$queue =  Pheanstalk::create('127.0.0.1');
+		$queue = Pheanstalk::create(Config::get('BEANSTALK_HOST') ?: '127.0.0.1');
 		$queue->watch(new TubeName($this->pool));
 		while(true)
 		{
@@ -134,7 +135,7 @@ class JobPoolProcessor
 			self::$log->error($pool.': Tried to add empty data.');
 		else
 		{
-			$queue = Pheanstalk::create('127.0.0.1');
+			$queue = Pheanstalk::create(Config::get('BEANSTALK_HOST') ?: '127.0.0.1');
 			$queue->useTube(new TubeName($pool));
 			$jobId=$queue->put($encoded,$priority,$delay,$ttr);
 			self::$log->info("Add ".$pool.'.'.$jobId->getId().": ".$encoded);
